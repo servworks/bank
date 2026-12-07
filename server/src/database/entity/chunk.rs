@@ -47,7 +47,7 @@ pub struct Model {
     pub id: i64,
 
     /// The state of the chunk.
-    state: ChunkState,
+    pub state: ChunkState,
 
     /// The hash of the uncompressed chunk.
     ///
