@@ -1,9 +1,8 @@
 [book]
-authors = ["Zhaofeng Li"]
+authors = ["Zhaofeng Li", "Trim Bresilla"]
 language = "en"
 src = "src"
 title = "Attic"
 
 [output.html]
-git-repository-url = "https://github.com/zhaofengli/attic"
-edit-url-template = "https://github.com/zhaofengli/attic/edit/main/book/{path}"
+default-theme = "navy"
