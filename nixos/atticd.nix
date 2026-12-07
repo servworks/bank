@@ -1,3 +1,4 @@
+self:
 {
   lib,
   pkgs,
@@ -9,10 +10,6 @@ let
   inherit (lib) types;
 
   cfg = config.services.atticd;
-
-  # unused when the entrypoint is flake
-  flake = import ../flake-compat.nix;
-  overlay = flake.defaultNix.overlays.default;
 
   format = pkgs.formats.toml { };
 
@@ -26,11 +23,11 @@ let
 
         export ATTIC_SERVER_TOKEN_HS256_SECRET_BASE64="dGVzdCBzZWNyZXQ="
         export ATTIC_SERVER_DATABASE_URL="sqlite://:memory:"
-        ${cfg.package}/bin/atticd --mode check-config -f $configFile
+        ${cfg.package}/bin/attic serve --mode check-config -f $configFile
         cat <$configFile >$out
       '';
 
-  atticadmShim = pkgs.writeShellScript "atticadm" ''
+  atticAdminShim = pkgs.writeShellScript "attic-admin" ''
     if [ -n "$ATTICADM_PWD" ]; then
       cd "$ATTICADM_PWD"
       if [ "$?" != "0" ]; then
@@ -38,10 +35,10 @@ let
       fi
     fi
 
-    exec ${cfg.package}/bin/atticadm -f ${checkedConfigFile} "$@"
+    exec ${cfg.package}/bin/attic admin -f ${checkedConfigFile} "$@"
   '';
 
-  atticadmWrapper = pkgs.writeShellScriptBin "atticd-atticadm" ''
+  atticAdminWrapper = pkgs.writeShellScriptBin "atticd-atticadm" ''
     exec systemd-run \
       --quiet \
       --pipe \
@@ -55,7 +52,7 @@ let
       --property=Environment=ATTICADM_PWD=$(pwd) \
       --working-directory / \
       -- \
-      ${atticadmShim} "$@"
+      ${atticAdminShim} "$@"
   '';
 
   hasLocalPostgresDB =
@@ -81,7 +78,11 @@ in
     services.atticd = {
       enable = lib.mkEnableOption "the atticd, the Nix Binary Cache server";
 
-      package = lib.mkPackageOption pkgs "attic-server" { };
+      package = lib.mkOption {
+        type = types.package;
+        default = self.packages.${pkgs.stdenv.hostPlatform.system}.attic;
+        description = "Package containing the unified attic binary.";
+      };
 
       environmentFile = lib.mkOption {
         description = ''
@@ -206,7 +207,7 @@ in
       wants = [ "network-online.target" ];
 
       serviceConfig = {
-        ExecStart = "${cfg.package}/bin/atticd -f ${checkedConfigFile} --mode ${cfg.mode}";
+        ExecStart = "${cfg.package}/bin/attic serve -f ${checkedConfigFile} --mode ${cfg.mode}";
         EnvironmentFile = cfg.environmentFile;
         StateDirectory = "atticd"; # for usage with local storage and sqlite
         DynamicUser = true;
@@ -260,11 +261,7 @@ in
     };
 
     environment.systemPackages = [
-      atticadmWrapper
-    ];
-
-    nixpkgs.overlays = lib.mkIf cfg.useFlakeCompatOverlay [
-      overlay
+      atticAdminWrapper
     ];
   };
 }

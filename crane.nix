@@ -1,180 +1,50 @@
-# For distribution from this repository as well as CI, we use Crane to build
-# Attic.
-
-{ stdenv
-, lib
-, buildPackages
-, craneLib
-, rust
-, runCommand
-, writeClosure
-, pkg-config
-, installShellFiles
-, jq
-
-, nix
-, boost
-, libarchive
-
-, extraPackageArgs ? {}
-}:
-
+{ pkgs, craneLib, extra ? { } }:
 let
-  version = "0.1.0";
-
-  ignoredPaths = [
-    ".ci"
-    ".github"
-    "book"
-    "flake"
-    "integration-tests"
-    "nixos"
-    "target"
-  ];
-
-  src = lib.cleanSourceWith {
-    filter = name: type: !(type == "directory" && builtins.elem (baseNameOf name) ignoredPaths);
-    src = lib.cleanSource ./.;
+  src = pkgs.lib.cleanSourceWith {
+    src = ./.;
+    filter = path: type:
+      (craneLib.filterCargoSources path type)
+      || pkgs.lib.hasSuffix ".toml" path
+      || pkgs.lib.hasSuffix ".html" path
+      || pkgs.lib.hasSuffix ".cpp" path
+      || pkgs.lib.hasSuffix ".hpp" path
+      || pkgs.lib.hasSuffix ".sh" path
+      || pkgs.lib.hasPrefix (toString ./src/server/core/hash/tests + "/") path
+      || pkgs.lib.hasPrefix (toString ./src/server/core/nix_store/tests + "/") path;
   };
-
   nativeBuildInputs = [
-    pkg-config
-    installShellFiles
+    pkgs.buildPackages.pkg-config
+    pkgs.installShellFiles
   ];
-
   buildInputs = [
-    nix boost
-    libarchive
+    pkgs.nix
+    pkgs.boost
+    pkgs.libarchive
   ];
-
-  crossArgs = let
-    rustTargetSpec = rust.toRustTargetSpec stdenv.hostPlatform;
-    rustTargetSpecEnv = lib.toUpper (builtins.replaceStrings [ "-" ] [ "_" ] rustTargetSpec);
-  in lib.optionalAttrs (stdenv.hostPlatform != stdenv.buildPlatform) {
-    depsBuildBuild = [ buildPackages.stdenv.cc ];
-
-    CARGO_BUILD_TARGET = rustTargetSpec;
-    "CARGO_TARGET_${rustTargetSpecEnv}_LINKER" = "${stdenv.cc.targetPrefix}cc";
-  };
-
-  extraArgs = crossArgs // extraPackageArgs;
-
-  cargoArtifacts = craneLib.buildDepsOnly ({
+  common = {
+    inherit src nativeBuildInputs buildInputs;
     pname = "attic";
-    inherit src version nativeBuildInputs buildInputs;
-
-    # By default it's "use-symlink", which causes Crane's `inheritCargoArtifactsHook`
-    # to copy the artifacts using `cp --no-preserve=mode` which breaks the executable
-    # bit of bindgen's build-script binary.
-    #
-    # With `use-zstd`, the cargo artifacts are archived in a `tar.zstd`. This is
-    # actually set if you use `buildPackage` without passing `cargoArtifacts`.
-    installCargoArtifactsMode = "use-zstd";
-  } // extraArgs);
-
-  mkAttic = {
-    packages,
-  }: let
-    cargoPackageArgs = map (p: "-p ${p}") packages;
-  in craneLib.buildPackage ({
-    pname = "attic";
-    inherit src version nativeBuildInputs buildInputs cargoArtifacts;
-
+    version = "0.1.0";
+    strictDeps = true;
     ATTIC_DISTRIBUTOR = "attic";
-
-    # See comment in `attic-tests`
-    doCheck = false;
-
-    cargoExtraArgs = lib.concatStringsSep " " cargoPackageArgs;
-
-    postInstall = lib.optionalString (stdenv.hostPlatform == stdenv.buildPlatform) ''
-      if [[ -f $out/bin/attic ]]; then
-        installShellCompletion --cmd attic \
-          --bash <($out/bin/attic gen-completions bash) \
-          --zsh <($out/bin/attic gen-completions zsh) \
-          --fish <($out/bin/attic gen-completions fish)
-      fi
-    '';
-
-    meta = with lib; {
-      description = "Multi-tenant Nix binary cache system";
-      homepage = "https://github.com/zhaofengli/attic";
-      license = licenses.asl20;
-      maintainers = with maintainers; [ zhaofengli ];
-      platforms = platforms.linux ++ platforms.darwin;
-      mainProgram = "attic";
-    };
-
-    passthru = {
-      inherit nix;
-    };
-  } // extraArgs);
-
-  attic = mkAttic {
-    packages = ["attic-client" "attic-server"];
-  };
-
-  # Client-only package.
-  attic-client = mkAttic {
-    packages = ["attic-client"];
-  };
-
-  # Server-only package with fat LTO enabled.
-  #
-  # Because of Cargo's feature unification, the common `attic` crate always
-  # has the `nix_store` feature enabled if the client and server are built
-  # together, leading to `atticd` linking against `libnixstore` as well. This
-  # package is slimmer with more optimization.
-  #
-  # We don't enable fat LTO in the default `attic` package since it
-  # dramatically increases build time.
-  attic-server = craneLib.buildPackage ({
-    pname = "attic-server";
-
-    # We don't pull in the common cargoArtifacts because the feature flags
-    # and LTO configs are different
-    inherit src version nativeBuildInputs buildInputs;
-
-    # See comment in `attic-tests`
-    doCheck = false;
-
-    cargoExtraArgs = "-p attic-server";
-
-    CARGO_PROFILE_RELEASE_LTO = "fat";
-    CARGO_PROFILE_RELEASE_CODEGEN_UNITS = "1";
-
-    meta = {
-      mainProgram = "atticd";
-    };
-  } // extraArgs);
-
-  # Attic interacts with Nix directly and its tests require trusted-user access
-  # to nix-daemon to import NARs, which is not possible in the build sandbox.
-  # In the CI pipeline, we build the test executable inside the sandbox, then
-  # run it outside.
-  attic-tests = craneLib.mkCargoDerivation ({
-    pname = "attic-tests";
-
-    inherit src version buildInputs cargoArtifacts;
-
-    nativeBuildInputs = nativeBuildInputs ++ [ jq ];
-
-    doCheck = true;
-
-    buildPhaseCargoCommand = "";
-    checkPhaseCargoCommand = "cargoWithProfile test --no-run --message-format=json >cargo-test.json";
-    doInstallCargoArtifacts = false;
-
-    installPhase = ''
-      runHook preInstall
-
-      mkdir -p $out/bin
-      jq -r 'select(.reason == "compiler-artifact" and .target.test and .executable) | .executable' <cargo-test.json | \
-        xargs -I _ cp _ $out/bin
-
-      runHook postInstall
-    '';
-  } // extraArgs);
+    installCargoArtifactsMode = "use-zstd";
+  } // extra;
+  cargoArtifacts = craneLib.buildDepsOnly common;
 in {
-  inherit cargoArtifacts attic attic-client attic-server attic-tests;
+  package = craneLib.buildPackage (common // {
+    inherit cargoArtifacts;
+    doCheck = false;
+    postInstall = pkgs.lib.optionalString (pkgs.stdenv.hostPlatform == pkgs.stdenv.buildPlatform) ''
+      installShellCompletion --cmd attic \
+        --bash <($out/bin/attic gen-completions bash) \
+        --zsh <($out/bin/attic gen-completions zsh) \
+        --fish <($out/bin/attic gen-completions fish)
+    '';
+    meta.mainProgram = "attic";
+  });
+  clippy = craneLib.cargoClippy (common // {
+    inherit cargoArtifacts;
+    cargoClippyExtraArgs = "--all-targets -- -D warnings";
+  });
+  fmt = craneLib.cargoFmt { inherit src; };
 }
