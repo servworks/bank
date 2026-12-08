@@ -13,7 +13,7 @@ use command::make_token::{self, MakeToken};
 pub enum AdminCommand {
     /// Generate a new token.
     MakeToken(MakeToken),
-    /// Inspect caches.
+    /// Create, configure, inspect, or destroy caches.
     Cache(CacheCmd),
     /// Inspect, delete, or prune cached store paths.
     Object(ObjectCmd),

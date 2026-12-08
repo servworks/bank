@@ -4,11 +4,16 @@ use std::path::PathBuf;
 use anyhow::{Result, anyhow, bail};
 use chrono::{DateTime, Duration, Utc};
 use clap::{Parser, Subcommand};
+use sea_orm::ActiveValue::Set;
+use sea_orm::sea_query::{Expr, OnConflict};
 use sea_orm::{ColumnTrait, Database, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder};
 use serde::Serialize;
 
 use crate::server::config::Config;
+use crate::server::core::cache::CacheName;
+use crate::server::core::signing::NixKeypair;
 use crate::server::database::entity::{
+    Json as DbJson,
     cache::{self, Entity as Cache},
     chunk::{ChunkState, Entity as Chunk},
     nar::Entity as Nar,
@@ -25,6 +30,48 @@ pub struct CacheCmd {
 pub enum CacheAction {
     /// List active caches with public keys, object counts, and total NAR sizes.
     List {
+        #[clap(long)]
+        json: bool,
+    },
+    /// Create a new binary cache with a generated signing keypair.
+    Create {
+        name: String,
+        #[clap(long, default_value_t = false, action = clap::ArgAction::Set)]
+        public: bool,
+        #[clap(long, default_value = "/nix/store")]
+        store_dir: String,
+        #[clap(long, default_value_t = 41)]
+        priority: i32,
+        #[clap(long = "upstream-cache-key-name")]
+        upstream_cache_key_names: Vec<String>,
+        #[clap(long)]
+        json: bool,
+    },
+    /// Update configuration fields on an existing cache.
+    Configure {
+        name: String,
+        #[clap(long)]
+        public: Option<bool>,
+        #[clap(long)]
+        store_dir: Option<String>,
+        #[clap(long)]
+        priority: Option<i32>,
+        #[clap(long = "upstream-cache-key-name")]
+        upstream_cache_key_names: Option<Vec<String>>,
+        #[clap(long)]
+        retention_period: Option<i32>,
+        #[clap(long, default_value_t = false)]
+        global_retention: bool,
+        #[clap(long, default_value_t = false)]
+        regenerate_keypair: bool,
+        #[clap(long)]
+        json: bool,
+    },
+    /// Delete an existing cache (soft-delete when configured, unless --hard is set).
+    Destroy {
+        name: String,
+        #[clap(long, default_value_t = false)]
+        hard: bool,
         #[clap(long)]
         json: bool,
     },
@@ -83,6 +130,13 @@ struct CacheInfo {
     path_count: usize,
     total_size_bytes: i64,
     newest_push: Option<String>,
+}
+
+#[derive(Serialize)]
+struct DestroyCacheInfo {
+    name: String,
+    deleted: bool,
+    soft_deleted: bool,
 }
 
 #[derive(Serialize)]
@@ -174,6 +228,176 @@ async fn list_caches_db(db: &DatabaseConnection) -> Result<Vec<CacheInfo>> {
         .collect())
 }
 
+struct ConfigureCacheParams {
+    public: Option<bool>,
+    store_dir: Option<String>,
+    priority: Option<i32>,
+    upstream_cache_key_names: Option<Vec<String>>,
+    retention_period: Option<i32>,
+    global_retention: bool,
+    regenerate_keypair: bool,
+}
+
+async fn create_cache_db(
+    db: &DatabaseConnection,
+    name: &str,
+    is_public: bool,
+    store_dir: String,
+    priority: i32,
+    upstream_cache_key_names: Vec<String>,
+) -> Result<CacheInfo> {
+    let cache_name = CacheName::new(name.to_owned()).map_err(|e| anyhow!("{e}"))?;
+    let keypair = NixKeypair::generate(cache_name.as_str()).map_err(|e| anyhow!("{e}"))?;
+    let public_key = keypair.export_public_key();
+    let upstreams = if upstream_cache_key_names.is_empty() {
+        vec!["cache.nixos.org-1".to_owned()]
+    } else {
+        upstream_cache_key_names
+    };
+
+    let num_inserted = Cache::insert(cache::ActiveModel {
+        name: Set(cache_name.to_string()),
+        keypair: Set(keypair.export_keypair()),
+        is_public: Set(is_public),
+        store_dir: Set(store_dir.clone()),
+        priority: Set(priority),
+        upstream_cache_key_names: Set(DbJson(upstreams)),
+        created_at: Set(Utc::now()),
+        ..Default::default()
+    })
+    .on_conflict(
+        OnConflict::column(cache::Column::Name)
+            .do_nothing()
+            .to_owned(),
+    )
+    .exec_without_returning(db)
+    .await?;
+
+    if num_inserted == 0 {
+        bail!("cache already exists: {name}");
+    }
+
+    Ok(CacheInfo {
+        name: cache_name.to_string(),
+        public_key,
+        is_public,
+        priority,
+        store_dir,
+        path_count: 0,
+        total_size_bytes: 0,
+        newest_push: None,
+    })
+}
+
+async fn configure_cache_db(
+    db: &DatabaseConnection,
+    name: &str,
+    params: ConfigureCacheParams,
+) -> Result<CacheInfo> {
+    let existing = Cache::find()
+        .filter(cache::Column::Name.eq(name))
+        .filter(cache::Column::DeletedAt.is_null())
+        .one(db)
+        .await?
+        .ok_or_else(|| anyhow!("no such cache: {name}"))?;
+
+    let mut update = cache::ActiveModel {
+        id: Set(existing.id),
+        ..Default::default()
+    };
+    let mut modified = false;
+
+    if params.regenerate_keypair {
+        let kp = NixKeypair::generate(name).map_err(|e| anyhow!("{e}"))?;
+        update.keypair = Set(kp.export_keypair());
+        modified = true;
+    }
+    if let Some(is_public) = params.public {
+        update.is_public = Set(is_public);
+        modified = true;
+    }
+    if let Some(store_dir) = params.store_dir {
+        update.store_dir = Set(store_dir);
+        modified = true;
+    }
+    if let Some(priority) = params.priority {
+        update.priority = Set(priority);
+        modified = true;
+    }
+    if let Some(upstreams) = params.upstream_cache_key_names {
+        update.upstream_cache_key_names = Set(DbJson(upstreams));
+        modified = true;
+    }
+    if params.global_retention {
+        update.retention_period = Set(None);
+        modified = true;
+    } else if let Some(period) = params.retention_period {
+        update.retention_period = Set(Some(period));
+        modified = true;
+    }
+
+    if !modified {
+        bail!("no modifiable fields were set");
+    }
+
+    let updated = Cache::update(update).exec(db).await?;
+    let public_key = updated
+        .keypair()
+        .map(|kp| kp.export_public_key())
+        .unwrap_or_default();
+
+    Ok(CacheInfo {
+        name: updated.name,
+        public_key,
+        is_public: updated.is_public,
+        priority: updated.priority,
+        store_dir: updated.store_dir,
+        path_count: 0,
+        total_size_bytes: 0,
+        newest_push: None,
+    })
+}
+
+async fn destroy_cache_db(
+    db: &DatabaseConnection,
+    name: &str,
+    soft_delete: bool,
+) -> Result<DestroyCacheInfo> {
+    let existing = Cache::find()
+        .filter(cache::Column::Name.eq(name))
+        .filter(cache::Column::DeletedAt.is_null())
+        .one(db)
+        .await?
+        .ok_or_else(|| anyhow!("no such cache: {name}"))?;
+
+    let rows_affected = if soft_delete {
+        Cache::update_many()
+            .col_expr(cache::Column::DeletedAt, Expr::value(Some(Utc::now())))
+            .filter(cache::Column::Id.eq(existing.id))
+            .filter(cache::Column::DeletedAt.is_null())
+            .exec(db)
+            .await?
+            .rows_affected
+    } else {
+        Cache::delete_many()
+            .filter(cache::Column::Id.eq(existing.id))
+            .filter(cache::Column::DeletedAt.is_null())
+            .exec(db)
+            .await?
+            .rows_affected
+    };
+
+    if rows_affected == 0 {
+        bail!("no such cache: {name}");
+    }
+
+    Ok(DestroyCacheInfo {
+        name: name.to_owned(),
+        deleted: true,
+        soft_deleted: soft_delete,
+    })
+}
+
 pub async fn run_cache(config: Config, cmd: CacheCmd) -> Result<()> {
     let db = connect(&config).await?;
     match cmd.action {
@@ -191,6 +415,83 @@ pub async fn run_cache(config: Config, cmd: CacheCmd) -> Result<()> {
                         c.total_size_bytes
                     );
                 }
+            }
+        }
+        CacheAction::Create {
+            name,
+            public,
+            store_dir,
+            priority,
+            upstream_cache_key_names,
+            json,
+        } => {
+            let info = create_cache_db(
+                &db,
+                &name,
+                public,
+                store_dir,
+                priority,
+                upstream_cache_key_names,
+            )
+            .await?;
+            if json {
+                println!("{}", serde_json::to_string(&info)?);
+            } else {
+                println!(
+                    "created {}\t{}\t{}",
+                    info.name,
+                    if info.is_public { "public" } else { "private" },
+                    info.public_key
+                );
+            }
+        }
+        CacheAction::Configure {
+            name,
+            public,
+            store_dir,
+            priority,
+            upstream_cache_key_names,
+            retention_period,
+            global_retention,
+            regenerate_keypair,
+            json,
+        } => {
+            let info = configure_cache_db(
+                &db,
+                &name,
+                ConfigureCacheParams {
+                    public,
+                    store_dir,
+                    priority,
+                    upstream_cache_key_names,
+                    retention_period,
+                    global_retention,
+                    regenerate_keypair,
+                },
+            )
+            .await?;
+            if json {
+                println!("{}", serde_json::to_string(&info)?);
+            } else {
+                println!(
+                    "updated {}\t{}\tpriority={}",
+                    info.name,
+                    if info.is_public { "public" } else { "private" },
+                    info.priority
+                );
+            }
+        }
+        CacheAction::Destroy { name, hard, json } => {
+            let soft = config.soft_delete_caches && !hard;
+            let info = destroy_cache_db(&db, &name, soft).await?;
+            if json {
+                println!("{}", serde_json::to_string(&info)?);
+            } else {
+                println!(
+                    "deleted {} ({})",
+                    info.name,
+                    if info.soft_deleted { "soft" } else { "hard" }
+                );
             }
         }
     }
@@ -560,5 +861,97 @@ mod tests {
         assert_eq!(stats.nar_size_bytes, 15000);
 
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn create_configure_and_destroy_cache_roundtrip() -> Result<()> {
+        let db = Database::connect("sqlite::memory:").await?;
+        Migrator::up(&db, None).await?;
+
+        let created = create_cache_db(
+            &db,
+            "staging",
+            true,
+            "/nix/store".to_owned(),
+            41,
+            vec!["cache.nixos.org-1".to_owned()],
+        )
+        .await?;
+        assert_eq!(created.name, "staging");
+        assert!(created.is_public);
+        assert!(created.public_key.starts_with("staging:"));
+
+        assert!(
+            create_cache_db(&db, "staging", false, "/nix/store".to_owned(), 41, vec![])
+                .await
+                .is_err()
+        );
+        assert!(
+            create_cache_db(&db, "_bad", false, "/nix/store".to_owned(), 41, vec![])
+                .await
+                .is_err()
+        );
+
+        let updated = configure_cache_db(
+            &db,
+            "staging",
+            ConfigureCacheParams {
+                public: Some(false),
+                store_dir: None,
+                priority: Some(50),
+                upstream_cache_key_names: None,
+                retention_period: None,
+                global_retention: false,
+                regenerate_keypair: false,
+            },
+        )
+        .await?;
+        assert!(!updated.is_public);
+        assert_eq!(updated.priority, 50);
+
+        let soft = destroy_cache_db(&db, "staging", true).await?;
+        assert!(soft.deleted && soft.soft_deleted);
+        assert!(list_caches_db(&db).await?.is_empty());
+
+        let hard_cache =
+            create_cache_db(&db, "ephemeral", false, "/nix/store".to_owned(), 41, vec![]).await?;
+        assert_eq!(hard_cache.name, "ephemeral");
+        let hard = destroy_cache_db(&db, "ephemeral", false).await?;
+        assert!(hard.deleted && !hard.soft_deleted);
+        assert!(destroy_cache_db(&db, "ephemeral", false).await.is_err());
+
+        Ok(())
+    }
+
+    #[test]
+    fn clap_parses_cache_admin_subcommands() {
+        let cases: &[&[&str]] = &[
+            &["cache", "list", "--json"],
+            &["cache", "create", "dev", "--public=true", "--json"],
+            &[
+                "cache",
+                "create",
+                "priv",
+                "--public=false",
+                "--priority",
+                "41",
+                "--json",
+            ],
+            &["cache", "configure", "dev", "--public=false", "--json"],
+            &[
+                "cache",
+                "configure",
+                "dev",
+                "--public=true",
+                "--priority",
+                "42",
+                "--json",
+            ],
+            &["cache", "destroy", "dev", "--json"],
+            &["cache", "destroy", "dev", "--hard", "--json"],
+        ];
+        for argv in cases {
+            CacheCmd::try_parse_from(*argv).unwrap_or_else(|e| panic!("failed on {argv:?}: {e}"));
+        }
     }
 }
