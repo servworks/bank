@@ -24,7 +24,7 @@ let
   common = {
     inherit src nativeBuildInputs buildInputs;
     pname = "attic";
-    version = "0.1.0";
+    version = "0.1.1";
     strictDeps = true;
     ATTIC_DISTRIBUTOR = "attic";
     installCargoArtifactsMode = "use-zstd";
