@@ -38,7 +38,7 @@ use crate::server::core::api::v1::upload_path::{
     UploadPathNarInfo, UploadPathResult, UploadPathResultKind,
 };
 use crate::server::core::cache::CacheName;
-use crate::server::core::error::AtticResult;
+use crate::server::core::error::BankResult;
 use crate::server::core::nix_store::{NixStore, StorePath, StorePathHash, ValidPathInfo};
 
 type JobSender = channel::Sender<ValidPathInfo>;
@@ -93,7 +93,7 @@ pub struct Pusher {
 /// Many store paths can be built in a short period of time, with each
 /// having a big closure. It can be very inefficient if we were to compute
 /// closure and query for missing paths for each individual path. This is
-/// especially true if we have a lot of remote builders (e.g., `attic watch-store`
+/// especially true if we have a lot of remote builders (e.g., `bank watch-store`
 /// running alongside a beefy Hydra instance).
 ///
 /// `PushSession` batches operations in order to minimize the number of
@@ -615,14 +615,14 @@ pub async fn upload_path(
     }
 }
 
-impl<S: Stream<Item = AtticResult<Vec<u8>>>> NarStreamProgress<S> {
+impl<S: Stream<Item = BankResult<Vec<u8>>>> NarStreamProgress<S> {
     fn new(stream: S, bar: ProgressBar) -> Self {
         Self { stream, bar }
     }
 }
 
-impl<S: Stream<Item = AtticResult<Vec<u8>>> + Unpin> Stream for NarStreamProgress<S> {
-    type Item = AtticResult<Vec<u8>>;
+impl<S: Stream<Item = BankResult<Vec<u8>>> + Unpin> Stream for NarStreamProgress<S> {
+    type Item = BankResult<Vec<u8>>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         match Pin::new(&mut self.stream).as_mut().poll_next(cx) {

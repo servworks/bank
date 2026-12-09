@@ -2,26 +2,26 @@
 
 ## Logging in
 
-You should have received an `attic login` command from an admin like the following:
+You should have received a `bank login` command from an admin like the following:
 
 ```
-attic login central https://attic.domain.tld/ eyJ...
+bank login central https://bank.domain.tld/ eyJ...
 ```
 
-The `attic` client can work with multiple servers at the same time.
+The `bank` client can work with multiple servers at the same time.
 To select the `foo` cache from server `central`, use one of the following:
 
 - `foo`, if the `central` server is configured as the default
 - `central:foo`
 
-To configure the default server, set `default-server` in `~/.config/attic/config.toml`.
+To configure the default server, set `default-server` in `~/.config/bank/config.toml`.
 
 ## Enabling a cache
 
 To configure Nix to automatically use cache `foo`:
 
 ```
-attic use foo
+bank use foo
 ```
 
 This adds the binary cache to your `~/.config/nix/nix.conf` and configures the credentials required to access it.
@@ -29,10 +29,10 @@ This adds the binary cache to your `~/.config/nix/nix.conf` and configures the c
 If you wish to configure Nix manually, you can view the binary cache endpoint and the cache public key:
 
 ```console
-$ attic cache info foo
+$ bank cache info foo
                Public: true
            Public Key: foo:WcnO6s4aVkB6CKRaPPpKvHLZykWXASV6c+/Ssg8uQEY=
-Binary Cache Endpoint: https://attic.domain.tld/foo
+Binary Cache Endpoint: https://bank.domain.tld/foo
       Store Directory: /nix/store
              Priority: 41
   Upstream Cache Keys: ["cache.nixos.org-1"]
@@ -45,7 +45,7 @@ On NixOS, you can configure the cache declaratively in your system configuration
 {
   nix.settings = {
     substituters = [
-      "https://attic.domain.tld/foo"
+      "https://bank.domain.tld/foo"
     ];
     trusted-public-keys = [
       "foo:WcnO6s4aVkB6CKRaPPpKvHLZykWXASV6c+/Ssg8uQEY="
@@ -63,12 +63,12 @@ To configure Nix to no longer use a cache, remove the corresponding entries from
 To push a store path to cache `foo`:
 
 ```bash
-attic push foo /nix/store/...
+bank push foo /nix/store/...
 ```
 
 Other examples include:
 
 ```bash
-attic push foo ./result
-attic push foo /run/current-system
+bank push foo ./result
+bank push foo /run/current-system
 ```

@@ -16,7 +16,7 @@ fn test_basic() {
         "sub": "meow",
         "exp": 4102324986,
         "nbf": 0,
-        "https://jwt.attic.rs/v1": {
+        "https://jwt.bank.rs/v1": {
           "caches": {
             "all-*": {"r":1},
             "all-ci-*": {"w":1},
@@ -37,7 +37,7 @@ fn test_basic() {
                 let base64_secret = "wyggPC0gaW52YWxpZCB1dGY4";
                 let dec_key = decode_token_hs256_secret_base64(base64_secret).unwrap();
 
-                let token = "eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.eyJleHAiOjQxMDIzMjQ5ODYsImh0dHBzOi8vand0LmF0dGljLnJzL3YxIjp7ImNhY2hlcyI6eyJhbGwtKiI6eyJyIjoxfSwiYWxsLWNpLSoiOnsidyI6MX0sImNhY2hlLXJvIjp7InIiOjF9LCJjYWNoZS1ydyI6eyJyIjoxLCJ3IjoxfSwidGVhbS0qIjp7ImNjIjoxLCJyIjoxLCJ3IjoxfX19LCJpYXQiOjE3MjgyMzI5OTYsIm5iZiI6MCwic3ViIjoibWVvdyJ9.wESluTI5K5v2W1WISGwAjazKMMUZBD-zSUYN-_XFN9I";
+                let token = "eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.eyJleHAiOjQxMDIzMjQ5ODYsImh0dHBzOi8vand0LmJhbmsucnMvdjEiOnsiY2FjaGVzIjp7ImFsbC0qIjp7InIiOjF9LCJhbGwtY2ktKiI6eyJ3IjoxfSwiY2FjaGUtcm8iOnsiciI6MX0sImNhY2hlLXJ3Ijp7InIiOjEsInciOjF9LCJ0ZWFtLSoiOnsiY2MiOjEsInIiOjEsInciOjF9fX0sImlhdCI6MTcyODIzMjk5NiwibmJmIjowLCJzdWIiOiJtZW93In0.k7MYKr2h_4-FPVqhplGBJtRbWCNQkqSYJu5Bka_GCfM";
 
                 Token::from_jwt(token, &SignatureType::HS256(dec_key), &None, &None).unwrap()
             }),
@@ -53,7 +53,7 @@ fn test_basic() {
                 let dec_key = decode_token_rs256_secret_base64(base64_secret).unwrap();
 
                 // TOKEN=$(jq -c < json | jwt encode --alg RS256 --secret @./rs256 -)
-                let token = "eyJ0eXAiOiJKV1QiLCJhbGciOiJSUzI1NiJ9.eyJleHAiOjQxMDIzMjQ5ODYsImh0dHBzOi8vand0LmF0dGljLnJzL3YxIjp7ImNhY2hlcyI6eyJhbGwtKiI6eyJyIjoxfSwiYWxsLWNpLSoiOnsidyI6MX0sImNhY2hlLXJvIjp7InIiOjF9LCJjYWNoZS1ydyI6eyJyIjoxLCJ3IjoxfSwidGVhbS0qIjp7ImNjIjoxLCJyIjoxLCJ3IjoxfX19LCJpYXQiOjE3MjIwMDUwNzksIm5iZiI6MCwic3ViIjoibWVvdyJ9.Zs24IUbQOpOjhEe0sfsoSSJhDrzf4v-_wX_ceKqHeb2MERY8XSIQ1RPTNVeOW4LfJHumJj_rxh8Wv2BRGZSMldrTt0Ab_N7FnkhA37_jnRvgvEjSG3V4fC8aA4KoOa-43NRpg4HmPxiXte5-6LneBOR94Wss868wC1b_2yX2zCc1wQoZA3LNo-CRLnL4Yp5wY4Bbgyguv_9mfqXVYZykZnxumyGwVFD-Rub3KQ9d53Rf9tKcvRk9qxO2q8F2PKjeaUBG2xZtGwkWTMvSmwR1dKtkPUyPggOzbLoUG-6fxfo7D3NyL5qWCSN_7CkI-xlsRSLY1gTq-FqXvcpHeZbc8w";
+                let token = "eyJ0eXAiOiJKV1QiLCJhbGciOiJSUzI1NiJ9.eyJleHAiOjQxMDIzMjQ5ODYsImh0dHBzOi8vand0LmJhbmsucnMvdjEiOnsiY2FjaGVzIjp7ImFsbC0qIjp7InIiOjF9LCJhbGwtY2ktKiI6eyJ3IjoxfSwiY2FjaGUtcm8iOnsiciI6MX0sImNhY2hlLXJ3Ijp7InIiOjEsInciOjF9LCJ0ZWFtLSoiOnsiY2MiOjEsInIiOjEsInciOjF9fX0sImlhdCI6MTcyMjAwNTA3OSwibmJmIjowLCJzdWIiOiJtZW93In0.uQut_33sNNxr0CRFS8hsxU-ytZ8wLsURLRYYhqMSd0J_7KIEdmjgoXQmaeYBS8rVydY0i-X-toSsiOxq37gtaDVnxZqRlW9o3m4s9hJ2hZEQvgAJwdje30n0wm7tkbs39e812IWT0Uk-V3qzi9ooohx8VWewDgfbcn5HQfpB_LoVdUFXI5NFIgpPhwFVWMiNehfi95GGS5t0UNdF-xuorp54NDxsf5SrIBHLa5Dj0vI-wvlvey1r5AL_GD_OYugzdL4qYrkRsmqPA-Ce9qxW4E9WO88wqrdI13DGH3lM1nItU0DArs5C6UFBIra7C19lWa0TdF0DszCUoDagW_vbqA";
 
                 Token::from_jwt(
                     token,

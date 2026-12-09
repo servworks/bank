@@ -1,7 +1,7 @@
-{ pkgs, craneLib, extra ? { } }:
+{ pkgs, craneLib, root ? ./.., extra ? { } }:
 let
   src = pkgs.lib.cleanSourceWith {
-    src = ./.;
+    src = root;
     filter = path: type:
       (craneLib.filterCargoSources path type)
       || pkgs.lib.hasSuffix ".toml" path
@@ -9,8 +9,8 @@ let
       || pkgs.lib.hasSuffix ".cpp" path
       || pkgs.lib.hasSuffix ".hpp" path
       || pkgs.lib.hasSuffix ".sh" path
-      || pkgs.lib.hasPrefix (toString ./src/server/core/hash/tests + "/") path
-      || pkgs.lib.hasPrefix (toString ./src/server/core/nix_store/tests + "/") path;
+      || pkgs.lib.hasPrefix (toString (root + "/src/server/core/hash/tests") + "/") path
+      || pkgs.lib.hasPrefix (toString (root + "/src/server/core/nix_store/tests") + "/") path;
   };
   nativeBuildInputs = [
     pkgs.buildPackages.pkg-config
@@ -23,10 +23,10 @@ let
   ];
   common = {
     inherit src nativeBuildInputs buildInputs;
-    pname = "attic";
+    pname = "bank";
     version = "0.1.1";
     strictDeps = true;
-    ATTIC_DISTRIBUTOR = "attic";
+    BANK_DISTRIBUTOR = "bank";
     installCargoArtifactsMode = "use-zstd";
   } // extra;
   cargoArtifacts = craneLib.buildDepsOnly common;
@@ -35,12 +35,12 @@ in {
     inherit cargoArtifacts;
     doCheck = false;
     postInstall = pkgs.lib.optionalString (pkgs.stdenv.hostPlatform == pkgs.stdenv.buildPlatform) ''
-      installShellCompletion --cmd attic \
-        --bash <($out/bin/attic gen-completions bash) \
-        --zsh <($out/bin/attic gen-completions zsh) \
-        --fish <($out/bin/attic gen-completions fish)
+      installShellCompletion --cmd bank \
+        --bash <($out/bin/bank gen-completions bash) \
+        --zsh <($out/bin/bank gen-completions zsh) \
+        --fish <($out/bin/bank gen-completions fish)
     '';
-    meta.mainProgram = "attic";
+    meta.mainProgram = "bank";
   });
   clippy = craneLib.cargoClippy (common // {
     inherit cargoArtifacts;

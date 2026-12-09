@@ -1,6 +1,6 @@
 use super::*;
 
-use crate::server::core::error::AtticError;
+use crate::server::core::error::BankError;
 use crate::server::core::nix_store::tests::test_nar;
 
 const BLOB: &[u8] = include_bytes!("blob");
@@ -37,26 +37,26 @@ fn test_from_typed() {
 
     assert!(matches!(
         Hash::from_typed("sha256"),
-        Err(AtticError::HashError(Error::NoColonSeparator))
+        Err(BankError::HashError(Error::NoColonSeparator))
     ));
 
     assert!(matches!(
         Hash::from_typed("sha256:"),
-        Err(AtticError::HashError(Error::InvalidHashStringLength { .. }))
+        Err(BankError::HashError(Error::InvalidHashStringLength { .. }))
     ));
 
     assert!(matches!(
         Hash::from_typed("sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"),
-        Err(AtticError::HashError(Error::InvalidBase32Hash))
+        Err(BankError::HashError(Error::InvalidBase32Hash))
     ));
 
     assert!(matches!(
         Hash::from_typed("sha256:gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg"),
-        Err(AtticError::HashError(Error::InvalidBase16Hash(_)))
+        Err(BankError::HashError(Error::InvalidBase16Hash(_)))
     ));
 
     assert!(matches!(
         Hash::from_typed("md5:invalid"),
-        Err(AtticError::HashError(Error::UnsupportedHashAlgorithm(alg))) if alg == "md5"
+        Err(BankError::HashError(Error::UnsupportedHashAlgorithm(alg))) if alg == "md5"
     ));
 }

@@ -1,10 +1,10 @@
 //! Access control.
 //!
-//! Access control in Attic is simple and stateless [0] - The server validates
-//! the JWT against the configured key and allows access based on the `https://jwt.attic.rs/v1`
+//! Access control in Bank is simple and stateless [0] - The server validates
+//! the JWT against the configured key and allows access based on the `https://jwt.bank.rs/v1`
 //! claim.
 //!
-//! One primary goal of the Attic Server is easy scalability. It's designed
+//! One primary goal of the Bank Server is easy scalability. It's designed
 //! to be deployed to serverless platforms like fly.io and have fast
 //! cold-start times. Instances are created and destoyed rapidly in response
 //! to requests.
@@ -35,7 +35,7 @@
 //! To add the token to Nix, use the following format in `~/.config/nix/netrc`:
 //!
 //! ```text
-//! machine attic.server.tld password eyJhb...
+//! machine bank.server.tld password eyJhb...
 //! ```
 //!
 //! ## Example token
@@ -44,7 +44,7 @@
 //! {
 //!   "sub": "meow",
 //!   "exp": 4102324986,
-//!   "https://jwt.attic.rs/v1": {
+//!   "https://jwt.bank.rs/v1": {
 //!     "caches": {
 //!       "cache-rw": {
 //!         "w": 1,
@@ -101,7 +101,7 @@ use serde_with::{BoolFromInt, serde_as};
 
 use crate::server::core::cache::{CacheName, CacheNamePattern};
 
-/// Custom claim namespace for the AtticAccess information.
+/// Custom claim namespace for the BankAccess information.
 ///
 /// Custom claim namespaces are required by platforms like Auth0, and
 /// custom claims without one will be silently dropped.
@@ -109,7 +109,7 @@ use crate::server::core::cache::{CacheName, CacheNamePattern};
 /// <https://auth0.com/docs/security/tokens/json-web-tokens/create-namespaced-custom-claims>
 ///
 /// Also change the `#[serde(rename)]` below if you change this.
-pub const CLAIM_NAMESPACE: &str = "https://jwt.attic.rs/v1";
+pub const CLAIM_NAMESPACE: &str = "https://jwt.bank.rs/v1";
 
 macro_rules! require_permission_function {
     ($name:ident, $descr:literal, $member:ident) => {
@@ -135,16 +135,16 @@ pub struct Token(JWTClaims<TokenClaims>);
 /// Claims of a JSON Web Token.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct TokenClaims {
-    /// Attic namespace.
-    #[serde(rename = "https://jwt.attic.rs/v1")]
-    attic_ns: AtticAccess,
+    /// Bank namespace.
+    #[serde(rename = "https://jwt.bank.rs/v1")]
+    bank_ns: BankAccess,
 }
 
 /// Permissions granted to a client.
 ///
-/// This is the content of the `attic-access` claim in JWTs.
+/// This is the content of the `bank-access` claim in JWTs.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct AtticAccess {
+pub struct BankAccess {
     /// Cache permissions.
     ///
     /// Keys here may include wildcards.
@@ -292,7 +292,7 @@ impl Token {
     /// Creates a new token with an expiration timestamp.
     pub fn new(sub: String, exp: &DateTime<Utc>) -> Self {
         let claims = TokenClaims {
-            attic_ns: Default::default(),
+            bank_ns: Default::default(),
         };
 
         let now_epoch = Utc::now().signed_duration_since(DateTime::UNIX_EPOCH);
@@ -355,7 +355,7 @@ impl Token {
     ) -> &mut CachePermission {
         use indexmap::map::Entry;
 
-        let access = self.attic_access_mut();
+        let access = self.bank_access_mut();
         match access.caches.entry(pattern) {
             Entry::Occupied(v) => v.into_mut(),
             Entry::Vacant(v) => v.insert(CachePermission::default()),
@@ -364,7 +364,7 @@ impl Token {
 
     /// Returns explicit permission granted for a cache.
     pub fn get_permission_for_cache(&self, cache: &CacheName) -> CachePermission {
-        let access = self.attic_access();
+        let access = self.bank_access();
 
         let pattern_key = cache.to_pattern();
         if let Some(direct_match) = access.caches.get(&pattern_key) {
@@ -380,12 +380,12 @@ impl Token {
         CachePermission::default()
     }
 
-    fn attic_access(&self) -> &AtticAccess {
-        &self.0.custom.attic_ns
+    fn bank_access(&self) -> &BankAccess {
+        &self.0.custom.bank_ns
     }
 
-    fn attic_access_mut(&mut self) -> &mut AtticAccess {
-        &mut self.0.custom.attic_ns
+    fn bank_access_mut(&mut self) -> &mut BankAccess {
+        &mut self.0.custom.bank_ns
     }
 }
 

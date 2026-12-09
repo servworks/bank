@@ -1,12 +1,12 @@
 [package]
-name = "attic"
+name = "bank"
 version = "0.1.1"
 edition = "2024"
 publish = false
 description = "Multi-tenant Nix binary cache server and CLI"
 
 [[bin]]
-name = "attic"
+name = "bank"
 path = "src/main.rs"
 doc = false
 

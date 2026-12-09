@@ -2,9 +2,9 @@
 //!
 //! Since Nix 2.0, Nix can use an alternative root for the store via
 //! `--store` while keeping the same `storeDir`. To test pulling from
-//! an Attic server with vanilla Nix, we create a temporary root
+//! a Bank server with vanilla Nix, we create a temporary root
 //! for the store, as well as `nix.conf` and `netrc` configurations
-//! required to connect to an Attic server.
+//! required to connect to a Bank server.
 //!
 //! ## Manual example
 //!
@@ -16,14 +16,14 @@
 //! `nix.conf`:
 //!
 //! ```text
-//! substituters = http://localhost:8080/attic-test
-//! trusted-public-keys = attic-test:KmfKk/KwUscRJ8obZd4w6LgaqHZcn6uhfh7FYW02DzA=
+//! substituters = http://localhost:8080/bank-test
+//! trusted-public-keys = bank-test:KmfKk/KwUscRJ8obZd4w6LgaqHZcn6uhfh7FYW02DzA=
 //! ```
 //!
 //! `netrc`:
 //!
 //! ```text
-//! machine localhost password eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4gRG9lIiwiaWF0IjoxNTE2MjM5MDIyLCJleHAiOjQwNzA5MDg4MDAsImh0dHBzOi8vemhhb2ZlbmdsaS5naXRodWIuaW8vYXR0aWMiOnsieC1hdHRpYy1hY2Nlc3MiOnsiY2FjaGVzIjp7IioiOnsicHVzaCI6dHJ1ZSwicHVsbCI6dHJ1ZX19fX19.58WIuL8H_fQGEPmUG7U61FUHtAmsHXanYtQFSgqni6U
+//! machine localhost password <JWT_TOKEN>
 //! ```
 
 use std::ffi::OsString;

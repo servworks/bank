@@ -132,7 +132,7 @@ fn init_logging(tokio_console: bool) {
 }
 
 fn dump_version() {
-    if env::var("ATTIC_DUMP_VERSION").is_ok() {
-        eprintln!("attic {}", env!("CARGO_PKG_VERSION"));
+    if env::var("BANK_DUMP_VERSION").is_ok() {
+        eprintln!("bank {}", env!("CARGO_PKG_VERSION"));
     }
 }

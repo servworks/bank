@@ -10,7 +10,7 @@ use axum::{
 };
 
 use super::{AuthState, RequestState, RequestStateInner, State};
-use crate::server::core::api::binary_cache::ATTIC_CACHE_VISIBILITY;
+use crate::server::core::api::binary_cache::BANK_CACHE_VISIBILITY;
 use crate::server::error::{ErrorKind, ServerResult};
 
 fn host_header(req: &Request) -> ServerResult<String> {
@@ -70,7 +70,7 @@ pub async fn restrict_host(
     Ok(next.run(req).await)
 }
 
-/// Sets the `X-Attic-Cache-Visibility` header in responses.
+/// Sets the `X-Bank-Cache-Visibility` header in responses.
 pub(crate) async fn set_visibility_header(
     Extension(req_state): Extension<RequestState>,
     req: Request,
@@ -81,7 +81,7 @@ pub(crate) async fn set_visibility_header(
     if req_state.public_cache.load(Ordering::Relaxed) {
         response
             .headers_mut()
-            .append(ATTIC_CACHE_VISIBILITY, HeaderValue::from_static("public"));
+            .append(BANK_CACHE_VISIBILITY, HeaderValue::from_static("public"));
     }
 
     Ok(response)

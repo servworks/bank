@@ -1,5 +1,5 @@
 {
-  description = "attic: a multi-tenant Nix binary cache server and CLI";
+  description = "bank: a multi-tenant Nix binary cache server and CLI";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
@@ -8,9 +8,9 @@
 
   outputs = { self, nixpkgs, crane }:
     let
-      systems = [ "x86_64-linux" "aarch64-linux" "aarch64-darwin" "x86_64-darwin" ];
+      systems = [ "x86_64-linux" "aarch64-linux" ];
       forAllSystems = nixpkgs.lib.genAttrs systems;
-      buildFor = pkgs: import ./crane.nix { inherit pkgs; craneLib = crane.mkLib pkgs; };
+      buildFor = pkgs: import ./nix/crane.nix { inherit pkgs; craneLib = crane.mkLib pkgs; root = ./.; };
     in {
       packages = forAllSystems (system:
         let
@@ -18,7 +18,7 @@
           native = buildFor pkgs;
         in {
           default = native.package;
-          attic = native.package;
+          bank = native.package;
         });
 
       checks = forAllSystems (system:
@@ -29,14 +29,14 @@
           inherit (build) clippy fmt;
         });
 
-      nixosModules.atticd = import ./nixos/atticd.nix self;
-      nixosModules.default = self.nixosModules.atticd;
+      nixosModules.bankd = import ./nix/bankd.nix self;
+      nixosModules.default = self.nixosModules.bankd;
 
       devShells = forAllSystems (system:
         let pkgs = import nixpkgs { inherit system; };
         in {
           default = pkgs.mkShell {
-            ATTIC_DISTRIBUTOR = "attic";
+            BANK_DISTRIBUTOR = "bank";
             NIX_PATH = "nixpkgs=${pkgs.path}";
             packages = with pkgs; [
               cargo rustc rustfmt clippy rust-analyzer pkg-config

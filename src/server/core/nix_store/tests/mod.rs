@@ -44,7 +44,7 @@ fn assert_base_name(store: &str, path: &str, expected: &str) {
 fn assert_base_name_err(store: &str, path: &str, err: &str) {
     let e = to_base_name(store.as_ref(), path.as_ref()).unwrap_err();
 
-    if let AtticError::InvalidStorePath { path: _, reason } = e {
+    if let BankError::InvalidStorePath { path: _, reason } = e {
         assert!(reason.contains(err));
     } else {
         panic!("to_base_name didn't return an InvalidStorePath");
@@ -239,7 +239,7 @@ async fn test_query_path_info() {
     assert_eq!(nar.nar().len() as u64, path_info.nar_size);
     assert_eq!(
         vec![PathBuf::from(
-            "3k1wymic8p7h5pfcqfhh0jan8ny2a712-attic-test-with-deps-c-final"
+            "hj4gzka57qxpszn247y8xqxm83g09cb0-bank-test-with-deps-c-final"
         ),],
         path_info.references
     );

@@ -28,7 +28,7 @@ use crate::server::core::cache::CacheName;
 use crate::server::core::io::merge_chunks;
 use crate::server::core::mime;
 use crate::server::core::nix_store::StorePathHash;
-use crate::server::database::AtticDatabase;
+use crate::server::database::BankDatabase;
 use crate::server::database::entity::chunk::ChunkModel;
 use crate::server::error::{ErrorKind, ServerResult};
 use crate::server::narinfo::NarInfo;

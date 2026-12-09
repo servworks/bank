@@ -8,7 +8,7 @@ use std::task::{Context, Poll};
 use futures::stream::{Stream, StreamExt};
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 
-use crate::server::core::{AtticError, AtticResult};
+use crate::server::core::{BankError, BankResult};
 
 // The C++ implementation takes care of concurrency
 #[repr(transparent)]
@@ -29,7 +29,7 @@ impl FfiNixStore {
 }
 
 /// Obtain a handle to the Nix store.
-pub unsafe fn open_nix_store() -> AtticResult<FfiNixStore> {
+pub unsafe fn open_nix_store() -> BankResult<FfiNixStore> {
     match ffi::open_nix_store() {
         Ok(ptr) => {
             let cell = UnsafeCell::new(ptr);
@@ -102,7 +102,7 @@ impl AsyncWriteAdapter {
     }
 
     /// Write everything the sender sends to us.
-    pub async fn write_all(mut self, mut writer: Box<dyn AsyncWrite + Unpin>) -> AtticResult<()> {
+    pub async fn write_all(mut self, mut writer: Box<dyn AsyncWrite + Unpin>) -> BankResult<()> {
         let writer = writer.as_mut();
 
         while let Some(data) = self.next().await {
@@ -125,7 +125,7 @@ impl AsyncWriteAdapter {
 }
 
 impl Stream for AsyncWriteAdapter {
-    type Item = AtticResult<Vec<u8>>;
+    type Item = BankResult<Vec<u8>>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         match self.receiver.poll_recv(cx) {
@@ -135,7 +135,7 @@ impl Stream for AsyncWriteAdapter {
                 match message {
                     Data(v) => Poll::Ready(Some(Ok(v))),
                     Error(exception) => {
-                        let error = AtticError::CxxError { exception };
+                        let error = BankError::CxxError { exception };
                         Poll::Ready(Some(Err(error)))
                     }
                     Eof => {
@@ -167,7 +167,7 @@ mod ffi {
     }
 
     unsafe extern "C++" {
-        include!("attic/src/server/core/nix_store/bindings/nix.hpp");
+        include!("bank/src/server/core/nix_store/bindings/nix.hpp");
 
         // =========
         // CNixStore

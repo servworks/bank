@@ -1,4 +1,4 @@
-//! The Attic Library.
+//! The Bank Library.
 
 #![deny(
     asm_sub_register,
@@ -31,4 +31,4 @@ pub mod testing;
 #[cfg(feature = "tokio")]
 pub mod util;
 
-pub use error::{AtticError, AtticResult};
+pub use error::{BankError, BankResult};

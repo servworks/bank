@@ -1,4 +1,4 @@
-#if defined(ATTIC_VARIANT_NIX)
+#if defined(BANK_VARIANT_NIX)
 	#if NIX_VERSION >= 234
 		#include <nix/util/signature/local-keys.hh>
 	#endif

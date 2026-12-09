@@ -1,10 +1,10 @@
-{ lib, stdenv, runCommand, attic, ansi2html }:
+{ lib, stdenv, runCommand, bank, ansi2html }:
 
 with builtins;
 
 let
   commands = {
-    attic = [
+    bank = [
       null
       "login"
       "use"
@@ -16,10 +16,10 @@ let
       "cache destroy"
       "cache info"
     ];
-    atticd = [
+    bankd = [
       null
     ];
-    atticadm = [
+    bankadm = [
       null
       "make-token"
     ];
@@ -39,6 +39,6 @@ let
     TERM=xterm-256color CLICOLOR_FORCE=1 ${fullCommand} --help | ansi2html -p
     echo '</div></pre>'
   '';
-in runCommand "attic-colorized-help" {
-  nativeBuildInputs = [ attic ansi2html ];
+in runCommand "bank-colorized-help" {
+  nativeBuildInputs = [ bank ansi2html ];
 } (concatStringsSep "\n" (lib.mapAttrsToList renderMarkdown commands))

@@ -30,7 +30,7 @@ use uuid::Uuid;
 use crate::server::compression::{CompressionStream, CompressorFn};
 use crate::server::config::CompressionType;
 use crate::server::core::api::v1::upload_path::{
-    ATTIC_NAR_INFO, ATTIC_NAR_INFO_PREAMBLE_SIZE, UploadPathNarInfo, UploadPathResult,
+    BANK_NAR_INFO, BANK_NAR_INFO_PREAMBLE_SIZE, UploadPathNarInfo, UploadPathResult,
     UploadPathResultKind,
 };
 use crate::server::core::chunking::chunk_stream;
@@ -48,7 +48,7 @@ use crate::server::database::entity::chunk::{self, ChunkState, Entity as Chunk};
 use crate::server::database::entity::chunkref::{self, Entity as ChunkRef};
 use crate::server::database::entity::nar::{self, Entity as Nar, NarState};
 use crate::server::database::entity::object::{self, Entity as Object, InsertExt};
-use crate::server::database::{AtticDatabase, ChunkGuard, NarGuard};
+use crate::server::database::{BankDatabase, ChunkGuard, NarGuard};
 
 /// Number of chunks to upload to the storage backend at once.
 ///
@@ -94,21 +94,21 @@ pub(crate) async fn upload_path(
         StreamReader::new(stream.map(|r| r.map_err(|e| io::Error::other(e.to_string()))));
 
     let upload_info: UploadPathNarInfo = {
-        if let Some(preamble_size_bytes) = headers.get(ATTIC_NAR_INFO_PREAMBLE_SIZE) {
+        if let Some(preamble_size_bytes) = headers.get(BANK_NAR_INFO_PREAMBLE_SIZE) {
             // Read from the beginning of the PUT body
             let preamble_size: usize = preamble_size_bytes
                 .to_str()
                 .map_err(|_| {
                     ErrorKind::RequestError(anyhow!(
                         "{} has invalid encoding",
-                        ATTIC_NAR_INFO_PREAMBLE_SIZE
+                        BANK_NAR_INFO_PREAMBLE_SIZE
                     ))
                 })?
                 .parse()
                 .map_err(|_| {
                     ErrorKind::RequestError(anyhow!(
                         "{} must be a valid unsigned integer",
-                        ATTIC_NAR_INFO_PREAMBLE_SIZE
+                        BANK_NAR_INFO_PREAMBLE_SIZE
                     ))
                 })?;
 
@@ -129,11 +129,11 @@ pub(crate) async fn upload_path(
             }
 
             serde_json::from_slice(&preamble).map_err(ServerError::request_error)?
-        } else if let Some(nar_info_bytes) = headers.get(ATTIC_NAR_INFO) {
-            // Read from X-Attic-Nar-Info header
+        } else if let Some(nar_info_bytes) = headers.get(BANK_NAR_INFO) {
+            // Read from X-Bank-Nar-Info header
             serde_json::from_slice(nar_info_bytes.as_bytes()).map_err(ServerError::request_error)?
         } else {
-            return Err(ErrorKind::RequestError(anyhow!("{} must be set", ATTIC_NAR_INFO)).into());
+            return Err(ErrorKind::RequestError(anyhow!("{} must be set", BANK_NAR_INFO)).into());
         }
     };
     let cache_name = &upload_info.cache;

@@ -56,7 +56,7 @@ use lazy_static::lazy_static;
 use regex::Regex;
 use serde::{Deserialize, Serialize, de};
 
-use crate::server::core::error::{AtticError, AtticResult};
+use crate::server::core::error::{BankError, BankResult};
 use crate::server::core::hash::Hash;
 
 #[cfg(feature = "nix_store")]
@@ -154,17 +154,17 @@ pub struct ValidPathInfo {
 #[cfg_attr(not(feature = "nix_store"), allow(dead_code))]
 impl StorePath {
     /// Creates a StorePath with a base name.
-    fn from_base_name(base_name: PathBuf) -> AtticResult<Self> {
+    fn from_base_name(base_name: PathBuf) -> BankResult<Self> {
         let s = base_name
             .as_os_str()
             .to_str()
-            .ok_or_else(|| AtticError::InvalidStorePathName {
+            .ok_or_else(|| BankError::InvalidStorePathName {
                 base_name: base_name.clone(),
                 reason: "Name contains non-UTF-8 characters",
             })?;
 
         if !STORE_BASE_NAME_REGEX.is_match(s) {
-            return Err(AtticError::InvalidStorePathName {
+            return Err(BankError::InvalidStorePathName {
                 base_name,
                 reason: "Name is of invalid format",
             });
@@ -222,16 +222,16 @@ impl StorePath {
 
 impl StorePathHash {
     /// Creates a store path hash from a string.
-    pub fn new(hash: String) -> AtticResult<Self> {
+    pub fn new(hash: String) -> BankResult<Self> {
         if hash.len() != STORE_PATH_HASH_LEN {
-            return Err(AtticError::InvalidStorePathHash {
+            return Err(BankError::InvalidStorePathHash {
                 hash,
                 reason: "Hash is of invalid length",
             });
         }
 
         if !STORE_PATH_HASH_REGEX.is_match(&hash) {
-            return Err(AtticError::InvalidStorePathHash {
+            return Err(BankError::InvalidStorePathHash {
                 hash,
                 reason: "Hash is of invalid format",
             });
@@ -275,18 +275,18 @@ impl<'de> Deserialize<'de> for StorePathHash {
 
 /// Returns the base store name of a path relative to a store root.
 #[cfg_attr(not(feature = "nix_store"), allow(dead_code))]
-fn to_base_name(store_dir: &Path, path: &Path) -> AtticResult<PathBuf> {
+fn to_base_name(store_dir: &Path, path: &Path) -> BankResult<PathBuf> {
     if let Ok(remaining) = path.strip_prefix(store_dir) {
         let first = remaining
             .iter()
             .next()
-            .ok_or_else(|| AtticError::InvalidStorePath {
+            .ok_or_else(|| BankError::InvalidStorePath {
                 path: path.to_owned(),
                 reason: "Path is store directory itself",
             })?;
 
         if first.len() < STORE_PATH_HASH_LEN {
-            Err(AtticError::InvalidStorePath {
+            Err(BankError::InvalidStorePath {
                 path: path.to_owned(),
                 reason: "Path is too short",
             })
@@ -294,7 +294,7 @@ fn to_base_name(store_dir: &Path, path: &Path) -> AtticResult<PathBuf> {
             Ok(PathBuf::from(first))
         }
     } else {
-        Err(AtticError::InvalidStorePath {
+        Err(BankError::InvalidStorePath {
             path: path.to_owned(),
             reason: "Path is not in store directory",
         })

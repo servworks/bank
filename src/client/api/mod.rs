@@ -16,25 +16,24 @@ use reqwest::{
 use serde::Deserialize;
 
 use crate::client::config::ServerConfig;
-use crate::client::version::ATTIC_DISTRIBUTOR;
+use crate::client::version::BANK_DISTRIBUTOR;
 use crate::server::core::api::v1::cache_config::{CacheConfig, CreateCacheRequest};
 use crate::server::core::api::v1::get_missing_paths::{
     GetMissingPathsRequest, GetMissingPathsResponse,
 };
 use crate::server::core::api::v1::upload_path::{
-    ATTIC_NAR_INFO, ATTIC_NAR_INFO_PREAMBLE_SIZE, UploadPathNarInfo, UploadPathResult,
+    BANK_NAR_INFO, BANK_NAR_INFO_PREAMBLE_SIZE, UploadPathNarInfo, UploadPathResult,
 };
 use crate::server::core::cache::CacheName;
 use crate::server::core::nix_store::StorePathHash;
 
-/// The User-Agent string of Attic.
-const ATTIC_USER_AGENT: &str =
-    formatcp!("Attic/{} ({})", env!("CARGO_PKG_NAME"), ATTIC_DISTRIBUTOR);
+/// The User-Agent string of Bank.
+const BANK_USER_AGENT: &str = formatcp!("Bank/{} ({})", env!("CARGO_PKG_NAME"), BANK_DISTRIBUTOR);
 
 /// The size threshold to send the upload info as part of the PUT body.
 const NAR_INFO_PREAMBLE_THRESHOLD: usize = 4 * 1024; // 4 KiB
 
-/// The Attic API client.
+/// The Bank API client.
 #[derive(Debug, Clone)]
 pub struct ApiClient {
     /// Base endpoint of the server.
@@ -193,11 +192,11 @@ impl ApiClient {
 
             let chained = preamble_stream.chain(stream.into_stream());
             req = req
-                .header(ATTIC_NAR_INFO_PREAMBLE_SIZE, preamble_len)
+                .header(BANK_NAR_INFO_PREAMBLE_SIZE, preamble_len)
                 .body(Body::wrap_stream(chained));
         } else {
             req = req
-                .header(ATTIC_NAR_INFO, HeaderValue::from_str(&upload_info_json)?)
+                .header(BANK_NAR_INFO, HeaderValue::from_str(&upload_info_json)?)
                 .body(Body::wrap_stream(stream));
         }
 
@@ -237,7 +236,7 @@ impl fmt::Display for StructuredApiError {
 fn build_http_client(token: Option<&str>) -> HttpClient {
     let mut headers = HeaderMap::new();
 
-    headers.insert(USER_AGENT, HeaderValue::from_str(ATTIC_USER_AGENT).unwrap());
+    headers.insert(USER_AGENT, HeaderValue::from_str(BANK_USER_AGENT).unwrap());
 
     if let Some(token) = token {
         let auth_header = HeaderValue::from_str(&format!("bearer {}", token)).unwrap();

@@ -20,7 +20,7 @@ fn test_basic() {
       {
         "sub": "meow",
         "exp": 4102324986,
-        "https://jwt.attic.rs/v1": {
+        "https://jwt.bank.rs/v1": {
           "caches": {
             "cache-rw": {"r":1,"w":1},
             "cache-ro": {"r":1},
@@ -30,7 +30,7 @@ fn test_basic() {
       }
     */
 
-    let token = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJtZW93IiwiZXhwIjo0MTAyMzI0OTg2LCJodHRwczovL2p3dC5hdHRpYy5ycy92MSI6eyJjYWNoZXMiOnsiY2FjaGUtcnciOnsiciI6MSwidyI6MX0sImNhY2hlLXJvIjp7InIiOjF9LCJ0ZWFtLSoiOnsiciI6MSwidyI6MSwiY2MiOjF9fX19.UlsIM9bQHr9SXGAcSQcoVPo9No8Zhh6Y5xfX8vCmKmA";
+    let token = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJtZW93IiwiZXhwIjo0MTAyMzI0OTg2LCJodHRwczovL2p3dC5iYW5rLnJzL3YxIjp7ImNhY2hlcyI6eyJjYWNoZS1ydyI6eyJyIjoxLCJ3IjoxfSwiY2FjaGUtcm8iOnsiciI6MX0sInRlYW0tKiI6eyJyIjoxLCJ3IjoxLCJjYyI6MX19fX0.TNl2Iq_hUqRjcQ1BTmCNeLRqDNWodUwMAJsOcNEmotI";
 
     let decoded = Token::from_jwt(token, &dec_key).unwrap();
 

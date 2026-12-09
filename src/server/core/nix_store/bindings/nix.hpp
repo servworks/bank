@@ -70,4 +70,4 @@ public:
 std::unique_ptr<CNixStore> open_nix_store();
 
 // Relies on our definitions
-#include "attic/src/server/core/nix_store/bindings/mod.rs.h"
+#include "bank/src/server/core/nix_store/bindings/mod.rs.h"

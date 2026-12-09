@@ -7,7 +7,7 @@ use sea_orm::DatabaseConnection;
 use tokio::sync::OnceCell;
 
 use crate::server::access::{CachePermission, Token};
-use crate::server::database::{AtticDatabase, entity::cache::CacheModel};
+use crate::server::database::{BankDatabase, entity::cache::CacheModel};
 use crate::server::error::ServerResult;
 use crate::server::{RequestState, State};
 

@@ -18,7 +18,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize, de};
 use wildmatch::WildMatch;
 
-use crate::server::core::error::{AtticError, AtticResult};
+use crate::server::core::error::{BankError, BankResult};
 
 /// The maximum allowable length of a cache name.
 pub const MAX_NAME_LENGTH: usize = 50;
@@ -71,7 +71,7 @@ pub struct CacheNamePattern {
 
 impl CacheName {
     /// Creates a cache name from a String.
-    pub fn new(name: String) -> AtticResult<Self> {
+    pub fn new(name: String) -> BankResult<Self> {
         validate_cache_name(&name, false)?;
         Ok(Self(name))
     }
@@ -109,16 +109,16 @@ impl fmt::Display for CacheName {
 }
 
 impl FromStr for CacheName {
-    type Err = AtticError;
+    type Err = BankError;
 
-    fn from_str(name: &str) -> AtticResult<Self> {
+    fn from_str(name: &str) -> BankResult<Self> {
         Self::new(name.to_owned())
     }
 }
 
 impl CacheNamePattern {
     /// Creates a cache name pattern from a String.
-    pub fn new(pattern: String) -> AtticResult<Self> {
+    pub fn new(pattern: String) -> BankResult<Self> {
         validate_cache_name(&pattern, true)?;
         let matcher = WildMatch::new(&pattern);
 
@@ -138,9 +138,9 @@ impl CacheNamePattern {
 }
 
 impl FromStr for CacheNamePattern {
-    type Err = AtticError;
+    type Err = BankError;
 
-    fn from_str(pattern: &str) -> AtticResult<Self> {
+    fn from_str(pattern: &str) -> BankResult<Self> {
         Self::new(pattern.to_owned())
     }
 }
@@ -180,7 +180,7 @@ impl PartialEq for CacheNamePattern {
 
 impl Eq for CacheNamePattern {}
 
-fn validate_cache_name(name: &str, allow_wildcards: bool) -> AtticResult<()> {
+fn validate_cache_name(name: &str, allow_wildcards: bool) -> BankResult<()> {
     let valid = if allow_wildcards {
         CACHE_NAME_PATTERN_REGEX.is_match(name)
     } else {
@@ -190,7 +190,7 @@ fn validate_cache_name(name: &str, allow_wildcards: bool) -> AtticResult<()> {
     if valid {
         Ok(())
     } else {
-        Err(AtticError::InvalidCacheName {
+        Err(BankError::InvalidCacheName {
             name: name.to_owned(),
         })
     }

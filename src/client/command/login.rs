@@ -5,7 +5,7 @@ use crate::client::cache::ServerName;
 use crate::client::cli::Opts;
 use crate::client::config::{Config, ServerConfig, ServerTokenConfig};
 
-/// Log into an Attic server.
+/// Log into a Bank server.
 #[derive(Debug, Parser)]
 pub struct Login {
     /// Name of the server.

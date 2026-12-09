@@ -1,6 +1,6 @@
 # Deploying to NixOS
 
-Attic provides [a NixOS module](https://github.com/zhaofengli/attic/blob/main/nixos/atticd.nix) that allows you to deploy the Attic Server on a NixOS machine.
+Bank provides [a NixOS module](https://github.com/servworks/bank/blob/main/nix/bankd.nix) that allows you to deploy the Bank Server on a NixOS machine.
 
 ## Prerequisites
 
@@ -20,7 +20,7 @@ nix run nixpkgs#openssl -- genrsa -traditional 4096 | base64 -w0
 Create a file on the server containing the following contents:
 
 ```
-ATTIC_SERVER_TOKEN_RS256_SECRET_BASE64="output from above"
+BANK_SERVER_TOKEN_RS256_SECRET_BASE64="output from above"
 ```
 
 Ensure the file is only accessible by root.
@@ -29,8 +29,8 @@ Ensure the file is only accessible by root.
 
 You can import the module in one of two ways:
 
-- Ad-hoc: Import the `nixos/atticd.nix` from [the repository](https://github.com/zhaofengli/attic).
-- Flakes: Add `github:zhaofengli/attic` as an input, then import `attic.nixosModules.atticd`.
+- Ad-hoc: Import the `nix/bankd.nix` from [the repository](https://github.com/servworks/bank).
+- Flakes: Add `github:servworks/bank` as an input, then import `bank.nixosModules.bankd`.
 
 ## Configuration
 
@@ -38,11 +38,11 @@ You can import the module in one of two ways:
 
 ```nix
 {
-  services.atticd = {
+  services.bankd = {
     enable = true;
 
     # Replace with absolute path to your environment file
-    environmentFile = "/etc/atticd.env";
+    environmentFile = "/etc/bankd.env";
 
     settings = {
       listen = "[::]:8080";
@@ -76,10 +76,10 @@ You can import the module in one of two ways:
 }
 ```
 
-After the new configuration is deployed, the Attic Server will be accessible on port 8080.
+After the new configuration is deployed, the Bank Server will be accessible on port 8080.
 It's highly recommended to place it behind a reverse proxy like [NGINX](https://nixos.wiki/wiki/Nginx) to provide HTTPS.
 
 ## Operations
 
-The NixOS module installs the `atticd-atticadm` wrapper which runs the `atticadm` command as the `atticd` user.
-Use this command to [generate new tokens](../../reference/atticadm-cli.md#atticadm-make-token) to be distributed to users.
+The NixOS module installs the `bankd-bankadm` wrapper which runs the `bankadm` command as the `bankd` user.
+Use this command to [generate new tokens](../../reference/bankadm-cli.md#bankadm-make-token) to be distributed to users.

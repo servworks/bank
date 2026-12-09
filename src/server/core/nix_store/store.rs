@@ -9,7 +9,7 @@ use tokio::task::spawn_blocking;
 
 use super::bindings::{AsyncWriteAdapter, FfiNixStore, open_nix_store};
 use super::{StorePath, ValidPathInfo, to_base_name};
-use crate::server::core::error::AtticResult;
+use crate::server::core::error::BankResult;
 use crate::server::core::hash::Hash;
 
 /// High-level wrapper for the Unix Domain Socket Nix Store.
@@ -23,7 +23,7 @@ pub struct NixStore {
 
 #[cfg(feature = "nix_store")]
 impl NixStore {
-    pub fn connect() -> AtticResult<Self> {
+    pub fn connect() -> BankResult<Self> {
         #[allow(unsafe_code)]
         let inner = unsafe { open_nix_store()? };
         let store_dir = PathBuf::from(inner.store().store_dir());
@@ -43,7 +43,7 @@ impl NixStore {
     ///
     /// This is a simple wrapper over `parse_store_path` that also
     /// follows symlinks.
-    pub fn follow_store_path<P: AsRef<Path>>(&self, path: P) -> AtticResult<StorePath> {
+    pub fn follow_store_path<P: AsRef<Path>>(&self, path: P) -> BankResult<StorePath> {
         // Some cases to consider:
         //
         // - `/nix/store/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee-nixos-system-x/sw` (a symlink to sw)
@@ -74,7 +74,7 @@ impl NixStore {
     ///
     /// The path must be under the store directory. See `follow_store_path`
     /// for an alternative that follows symlinks.
-    pub fn parse_store_path<P: AsRef<Path>>(&self, path: P) -> AtticResult<StorePath> {
+    pub fn parse_store_path<P: AsRef<Path>>(&self, path: P) -> BankResult<StorePath> {
         let base_name = to_base_name(&self.store_dir, path.as_ref())?;
         StorePath::from_base_name(base_name)
     }
@@ -113,7 +113,7 @@ impl NixStore {
         flip_directions: bool,
         include_outputs: bool,
         include_derivers: bool,
-    ) -> AtticResult<Vec<StorePath>> {
+    ) -> BankResult<Vec<StorePath>> {
         let inner = self.inner.clone();
 
         spawn_blocking(move || {
@@ -156,7 +156,7 @@ impl NixStore {
         flip_directions: bool,
         include_outputs: bool,
         include_derivers: bool,
-    ) -> AtticResult<Vec<StorePath>> {
+    ) -> BankResult<Vec<StorePath>> {
         let inner = self.inner.clone();
 
         spawn_blocking(move || {
@@ -192,7 +192,7 @@ impl NixStore {
     }
 
     /// Returns detailed information on a path.
-    pub async fn query_path_info(&self, store_path: StorePath) -> AtticResult<ValidPathInfo> {
+    pub async fn query_path_info(&self, store_path: StorePath) -> BankResult<ValidPathInfo> {
         let inner = self.inner.clone();
 
         spawn_blocking(move || {

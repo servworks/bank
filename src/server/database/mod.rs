@@ -31,7 +31,7 @@ const SELECT_NAR: &str = "N_";
 const SELECT_CHUNK: &str = "CH_";
 const SELECT_CHUNKREF: &str = "CHR_";
 
-pub trait AtticDatabase: Send + Sync {
+pub trait BankDatabase: Send + Sync {
     /// Retrieves an object in a binary cache by its store path hash, returning all its
     /// chunks.
     fn find_object_and_chunks_by_store_path_hash(
@@ -140,7 +140,7 @@ pub fn build_cache_object_nar_query(include_chunks: bool) -> Select<Object> {
     query
 }
 
-impl AtticDatabase for DatabaseConnection {
+impl BankDatabase for DatabaseConnection {
     async fn find_object_and_chunks_by_store_path_hash(
         &self,
         cache: &CacheName,

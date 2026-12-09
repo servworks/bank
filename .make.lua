@@ -1,13 +1,13 @@
 local make = oslo.make
 
-make.recipe { name = "build", desc = "build attic",
+make.recipe { name = "build", desc = "build bank",
   run = function() sh.cargo("build", "--all-targets") end }
 make.alias("b", "build")
 
-make.recipe { name = "run", desc = "start attic serve with server.toml (copy server.example.toml first)",
+make.recipe { name = "run", desc = "start bank serve with server.toml (copy config/server.example.toml first)",
   run = function()
     assert(oslo.run { "test", "-f", "server.toml" }.ok,
-      "server.toml is missing; copy server.example.toml to server.toml and adjust it")
+      "server.toml is missing; copy config/server.example.toml to server.toml and adjust it")
     sh.cargo("run", "--", "serve", "-f", "server.toml")
   end }
 make.alias("r", "run")

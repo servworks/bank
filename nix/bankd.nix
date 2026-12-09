@@ -9,36 +9,36 @@ self:
 let
   inherit (lib) types;
 
-  cfg = config.services.atticd;
+  cfg = config.services.bankd;
 
   format = pkgs.formats.toml { };
 
   checkedConfigFile =
-    pkgs.runCommand "checked-attic-server.toml"
+    pkgs.runCommand "checked-bank-server.toml"
       {
         configFile = cfg.configFile;
       }
       ''
         cat $configFile
 
-        export ATTIC_SERVER_TOKEN_HS256_SECRET_BASE64="dGVzdCBzZWNyZXQ="
-        export ATTIC_SERVER_DATABASE_URL="sqlite://:memory:"
-        ${cfg.package}/bin/attic serve --mode check-config -f $configFile
+        export BANK_SERVER_TOKEN_HS256_SECRET_BASE64="dGVzdCBzZWNyZXQ="
+        export BANK_SERVER_DATABASE_URL="sqlite://:memory:"
+        ${cfg.package}/bin/bank serve --mode check-config -f $configFile
         cat <$configFile >$out
       '';
 
-  atticAdminShim = pkgs.writeShellScript "attic-admin" ''
-    if [ -n "$ATTICADM_PWD" ]; then
-      cd "$ATTICADM_PWD"
+  bankAdminShim = pkgs.writeShellScript "bank-admin" ''
+    if [ -n "$BANKADM_PWD" ]; then
+      cd "$BANKADM_PWD"
       if [ "$?" != "0" ]; then
-        >&2 echo "Warning: Failed to change directory to $ATTICADM_PWD"
+        >&2 echo "Warning: Failed to change directory to $BANKADM_PWD"
       fi
     fi
 
-    exec ${cfg.package}/bin/attic admin -f ${checkedConfigFile} "$@"
+    exec ${cfg.package}/bin/bank admin -f ${checkedConfigFile} "$@"
   '';
 
-  atticAdminWrapper = pkgs.writeShellScriptBin "atticd-atticadm" ''
+  bankAdminWrapper = pkgs.writeShellScriptBin "bankd-bankadm" ''
     exec systemd-run \
       --quiet \
       --pipe \
@@ -49,10 +49,10 @@ let
       --property=EnvironmentFile=${cfg.environmentFile} \
       --property=DynamicUser=yes \
       --property=User=${cfg.user} \
-      --property=Environment=ATTICADM_PWD=$(pwd) \
+      --property=Environment=BANKADM_PWD=$(pwd) \
       --working-directory / \
       -- \
-      ${atticAdminShim} "$@"
+      ${bankAdminShim} "$@"
   '';
 
   hasLocalPostgresDB =
@@ -69,19 +69,17 @@ let
 in
 {
   imports = [
-    (lib.mkRenamedOptionModule [ "services" "atticd" "credentialsFile" ] [ "services" "atticd" "environmentFile" ])
+    (lib.mkRenamedOptionModule [ "services" "bankd" "credentialsFile" ] [ "services" "bankd" "environmentFile" ])
   ];
 
-  disabledModules = [ "services/networking/atticd.nix" ];
-
   options = {
-    services.atticd = {
-      enable = lib.mkEnableOption "the atticd, the Nix Binary Cache server";
+    services.bankd = {
+      enable = lib.mkEnableOption "the bankd, the Nix Binary Cache server";
 
       package = lib.mkOption {
         type = types.package;
-        default = self.packages.${pkgs.stdenv.hostPlatform.system}.attic;
-        description = "Package containing the unified attic binary.";
+        default = self.packages.${pkgs.stdenv.hostPlatform.system}.bank;
+        description = "Package containing the unified bank binary.";
       };
 
       environmentFile = lib.mkOption {
@@ -89,7 +87,7 @@ in
           Path to an EnvironmentFile containing required environment
           variables:
 
-          - ATTIC_SERVER_TOKEN_RS256_SECRET_BASE64: The base64-encoded RSA PEM PKCS1 of the
+          - BANK_SERVER_TOKEN_RS256_SECRET_BASE64: The base64-encoded RSA PEM PKCS1 of the
             RS256 JWT secret. Generate it with `openssl genrsa -traditional 4096 | base64 -w0`.
         '';
         type = types.nullOr types.path;
@@ -98,23 +96,23 @@ in
 
       user = lib.mkOption {
         description = ''
-          The user under which attic runs.
+          The user under which bank runs.
         '';
         type = types.str;
-        default = "atticd";
+        default = "bankd";
       };
 
       group = lib.mkOption {
         description = ''
-          The group under which attic runs.
+          The group under which bank runs.
         '';
         type = types.str;
-        default = "atticd";
+        default = "bankd";
       };
 
       settings = lib.mkOption {
         description = ''
-          Structured configurations of atticd.
+          Structured configurations of bankd.
         '';
         type = format.type;
         default = { }; # setting defaults here does not compose well
@@ -122,13 +120,13 @@ in
 
       configFile = lib.mkOption {
         description = ''
-          Path to an existing atticd configuration file.
+          Path to an existing bankd configuration file.
 
-          By default, it's generated from `services.atticd.settings`.
+          By default, it's generated from `services.bankd.settings`.
         '';
         type = types.path;
         default = format.generate "server.toml" cfg.settings;
-        defaultText = "generated from `services.atticd.settings`";
+        defaultText = "generated from `services.bankd.settings`";
       };
 
       mode = lib.mkOption {
@@ -141,7 +139,7 @@ in
 
           'garbage-collector' only runs the garbage collector periodically.
 
-          A simple NixOS-based Attic deployment will typically have one 'monolithic' and any number of 'api-server' nodes.
+          A simple NixOS-based Bank deployment will typically have one 'monolithic' and any number of 'api-server' nodes.
 
           There are several other supported modes that perform one-off operations, but these are the only ones that make sense to run via the NixOS module.
         '';
@@ -170,46 +168,46 @@ in
       {
         assertion = cfg.environmentFile != null;
         message = ''
-          <option>services.atticd.environmentFile</option> is not set.
+          <option>services.bankd.environmentFile</option> is not set.
 
           Run `openssl genrsa -traditional -out private_key.pem 4096 | base64 -w0` and create a file with the following contents:
 
-          ATTIC_SERVER_TOKEN_RS256_SECRET="output from command"
+          BANK_SERVER_TOKEN_RS256_SECRET_BASE64="output from command"
 
-          Then, set `services.atticd.environmentFile` to the quoted absolute path of the file.
+          Then, set `services.bankd.environmentFile` to the quoted absolute path of the file.
         '';
       }
       {
         assertion = !lib.isStorePath cfg.environmentFile;
         message = ''
-          <option>services.atticd.environmentFile</option> points to a path in the Nix store. The Nix store is globally readable.
+          <option>services.bankd.environmentFile</option> points to a path in the Nix store. The Nix store is globally readable.
 
           You should use a quoted absolute path to prevent leaking secrets in the Nix store.
         '';
       }
     ];
 
-    services.atticd.settings = {
-      database.url = lib.mkDefault "sqlite:///var/lib/atticd/server.db?mode=rwc";
+    services.bankd.settings = {
+      database.url = lib.mkDefault "sqlite:///var/lib/bankd/server.db?mode=rwc";
 
       # "storage" is internally tagged
       # if the user sets something the whole thing must be replaced
       storage = lib.mkDefault {
         type = "local";
-        path = "/var/lib/atticd/storage";
+        path = "/var/lib/bankd/storage";
       };
     };
 
-    systemd.services.atticd = {
+    systemd.services.bankd = {
       wantedBy = [ "multi-user.target" ];
       after = [ "network-online.target" ] ++ lib.optionals hasLocalPostgresDB [ "postgresql.service" ];
       requires = lib.optionals hasLocalPostgresDB [ "postgresql.service" ];
       wants = [ "network-online.target" ];
 
       serviceConfig = {
-        ExecStart = "${cfg.package}/bin/attic serve -f ${checkedConfigFile} --mode ${cfg.mode}";
+        ExecStart = "${cfg.package}/bin/bank serve -f ${checkedConfigFile} --mode ${cfg.mode}";
         EnvironmentFile = cfg.environmentFile;
-        StateDirectory = "atticd"; # for usage with local storage and sqlite
+        StateDirectory = "bankd"; # for usage with local storage and sqlite
         DynamicUser = true;
         User = cfg.user;
         Group = cfg.group;
@@ -238,7 +236,7 @@ in
         ReadWritePaths =
           let
             path = cfg.settings.storage.path;
-            isDefaultStateDirectory = path == "/var/lib/atticd" || lib.hasPrefix "/var/lib/atticd/" path;
+            isDefaultStateDirectory = path == "/var/lib/bankd" || lib.hasPrefix "/var/lib/bankd/" path;
           in
           lib.optionals (cfg.settings.storage.type or "" == "local" && !isDefaultStateDirectory) [ path ];
         RemoveIPC = true;
@@ -261,7 +259,7 @@ in
     };
 
     environment.systemPackages = [
-      atticAdminWrapper
+      bankAdminWrapper
     ];
   };
 }

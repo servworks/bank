@@ -13,59 +13,59 @@ use tokio::fs::{File, OpenOptions};
 use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::process::Command;
 
-use crate::server::core::error::AtticResult;
+use crate::server::core::error::BankResult;
 use crate::server::core::nix_store::StorePath;
 
-/// Expected values for `nm1w9sdm6j6icmhd2q3260hl1w9zj6li-attic-test-no-deps`.
+/// Expected values for `jk7c0acpcp03198jmzhr1ss783rq13p6-bank-test-no-deps`.
 pub const NO_DEPS: TestNar = TestNar {
-    store_path: "/nix/store/nm1w9sdm6j6icmhd2q3260hl1w9zj6li-attic-test-no-deps",
-    _original_file: include_bytes!("nar/nm1w9sdm6j6icmhd2q3260hl1w9zj6li-attic-test-no-deps"),
-    nar: include_bytes!("nar/nm1w9sdm6j6icmhd2q3260hl1w9zj6li-attic-test-no-deps.nar"),
-    export: include_bytes!("nar/nm1w9sdm6j6icmhd2q3260hl1w9zj6li-attic-test-no-deps.export"),
-    closure: &["nm1w9sdm6j6icmhd2q3260hl1w9zj6li-attic-test-no-deps"],
+    store_path: "/nix/store/jk7c0acpcp03198jmzhr1ss783rq13p6-bank-test-no-deps",
+    _original_file: include_bytes!("nar/jk7c0acpcp03198jmzhr1ss783rq13p6-bank-test-no-deps"),
+    nar: include_bytes!("nar/jk7c0acpcp03198jmzhr1ss783rq13p6-bank-test-no-deps.nar"),
+    export: include_bytes!("nar/jk7c0acpcp03198jmzhr1ss783rq13p6-bank-test-no-deps.export"),
+    closure: &["jk7c0acpcp03198jmzhr1ss783rq13p6-bank-test-no-deps"],
 };
 
-/// Expected values for `n7q4i7rlmbk4xz8qdsxpm6jbhrnxraq2-attic-test-with-deps-a`.
+/// Expected values for `w2frk18fg63hl97k0yx2bqi7vqkni06n-bank-test-with-deps-a`.
 ///
-/// This depends on `544qcchwgcgpz3xi1bbml28f8jj6009p-attic-test-with-deps-b` as well
-/// as `3k1wymic8p7h5pfcqfhh0jan8ny2a712-attic-test-with-deps-c-final`.
+/// This depends on `pdrl49vgyvqsvzb2idvqz5wrxmdpw55n-bank-test-with-deps-b` as well
+/// as `hj4gzka57qxpszn247y8xqxm83g09cb0-bank-test-with-deps-c-final`.
 pub const WITH_DEPS_A: TestNar = TestNar {
-    store_path: "/nix/store/n7q4i7rlmbk4xz8qdsxpm6jbhrnxraq2-attic-test-with-deps-a",
-    _original_file: include_bytes!("nar/n7q4i7rlmbk4xz8qdsxpm6jbhrnxraq2-attic-test-with-deps-a"),
-    nar: include_bytes!("nar/n7q4i7rlmbk4xz8qdsxpm6jbhrnxraq2-attic-test-with-deps-a.nar"),
-    export: include_bytes!("nar/n7q4i7rlmbk4xz8qdsxpm6jbhrnxraq2-attic-test-with-deps-a.export"),
+    store_path: "/nix/store/w2frk18fg63hl97k0yx2bqi7vqkni06n-bank-test-with-deps-a",
+    _original_file: include_bytes!("nar/w2frk18fg63hl97k0yx2bqi7vqkni06n-bank-test-with-deps-a"),
+    nar: include_bytes!("nar/w2frk18fg63hl97k0yx2bqi7vqkni06n-bank-test-with-deps-a.nar"),
+    export: include_bytes!("nar/w2frk18fg63hl97k0yx2bqi7vqkni06n-bank-test-with-deps-a.export"),
     closure: &[
-        "n7q4i7rlmbk4xz8qdsxpm6jbhrnxraq2-attic-test-with-deps-a",
-        "544qcchwgcgpz3xi1bbml28f8jj6009p-attic-test-with-deps-b",
-        "3k1wymic8p7h5pfcqfhh0jan8ny2a712-attic-test-with-deps-c-final",
+        "w2frk18fg63hl97k0yx2bqi7vqkni06n-bank-test-with-deps-a",
+        "pdrl49vgyvqsvzb2idvqz5wrxmdpw55n-bank-test-with-deps-b",
+        "hj4gzka57qxpszn247y8xqxm83g09cb0-bank-test-with-deps-c-final",
     ],
 };
 
-/// Expected values for `544qcchwgcgpz3xi1bbml28f8jj6009p-attic-test-with-deps-b`.
+/// Expected values for `pdrl49vgyvqsvzb2idvqz5wrxmdpw55n-bank-test-with-deps-b`.
 ///
-/// This depends on `3k1wymic8p7h5pfcqfhh0jan8ny2a712-attic-test-with-deps-c-final`.
+/// This depends on `hj4gzka57qxpszn247y8xqxm83g09cb0-bank-test-with-deps-c-final`.
 pub const WITH_DEPS_B: TestNar = TestNar {
-    store_path: "/nix/store/544qcchwgcgpz3xi1bbml28f8jj6009p-attic-test-with-deps-b",
-    _original_file: include_bytes!("nar/544qcchwgcgpz3xi1bbml28f8jj6009p-attic-test-with-deps-b"),
-    nar: include_bytes!("nar/544qcchwgcgpz3xi1bbml28f8jj6009p-attic-test-with-deps-b.nar"),
-    export: include_bytes!("nar/544qcchwgcgpz3xi1bbml28f8jj6009p-attic-test-with-deps-b.export"),
+    store_path: "/nix/store/pdrl49vgyvqsvzb2idvqz5wrxmdpw55n-bank-test-with-deps-b",
+    _original_file: include_bytes!("nar/pdrl49vgyvqsvzb2idvqz5wrxmdpw55n-bank-test-with-deps-b"),
+    nar: include_bytes!("nar/pdrl49vgyvqsvzb2idvqz5wrxmdpw55n-bank-test-with-deps-b.nar"),
+    export: include_bytes!("nar/pdrl49vgyvqsvzb2idvqz5wrxmdpw55n-bank-test-with-deps-b.export"),
     closure: &[
-        "544qcchwgcgpz3xi1bbml28f8jj6009p-attic-test-with-deps-b",
-        "3k1wymic8p7h5pfcqfhh0jan8ny2a712-attic-test-with-deps-c-final",
+        "pdrl49vgyvqsvzb2idvqz5wrxmdpw55n-bank-test-with-deps-b",
+        "hj4gzka57qxpszn247y8xqxm83g09cb0-bank-test-with-deps-c-final",
     ],
 };
 
-/// Expected values for `3k1wymic8p7h5pfcqfhh0jan8ny2a712-attic-test-with-deps-c-final`.
+/// Expected values for `hj4gzka57qxpszn247y8xqxm83g09cb0-bank-test-with-deps-c-final`.
 pub const WITH_DEPS_C: TestNar = TestNar {
-    store_path: "/nix/store/3k1wymic8p7h5pfcqfhh0jan8ny2a712-attic-test-with-deps-c-final",
+    store_path: "/nix/store/hj4gzka57qxpszn247y8xqxm83g09cb0-bank-test-with-deps-c-final",
     _original_file: include_bytes!(
-        "nar/3k1wymic8p7h5pfcqfhh0jan8ny2a712-attic-test-with-deps-c-final"
+        "nar/hj4gzka57qxpszn247y8xqxm83g09cb0-bank-test-with-deps-c-final"
     ),
-    nar: include_bytes!("nar/3k1wymic8p7h5pfcqfhh0jan8ny2a712-attic-test-with-deps-c-final.nar"),
+    nar: include_bytes!("nar/hj4gzka57qxpszn247y8xqxm83g09cb0-bank-test-with-deps-c-final.nar"),
     export: include_bytes!(
-        "nar/3k1wymic8p7h5pfcqfhh0jan8ny2a712-attic-test-with-deps-c-final.export"
+        "nar/hj4gzka57qxpszn247y8xqxm83g09cb0-bank-test-with-deps-c-final.export"
     ),
-    closure: &["3k1wymic8p7h5pfcqfhh0jan8ny2a712-attic-test-with-deps-c-final"],
+    closure: &["hj4gzka57qxpszn247y8xqxm83g09cb0-bank-test-with-deps-c-final"],
 };
 
 /// A test NAR.
@@ -149,7 +149,7 @@ impl TestNar {
                 let bp = PathBuf::from(bp);
                 StorePath::from_base_name(bp)
             })
-            .collect::<AtticResult<HashSet<StorePath>>>()
+            .collect::<BankResult<HashSet<StorePath>>>()
             .unwrap()
     }
 

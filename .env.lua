@@ -1,4 +1,4 @@
--- attic's directory environment.
+-- bank's directory environment.
 
 oslo.direnv.nix_develop()
 

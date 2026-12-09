@@ -15,8 +15,8 @@ allowed-hosts = []
 # API endpoint is synthesized from the client's `Host` header which may
 # be insecure.
 #
-# The API endpoint _must_ end with a slash (e.g., `https://domain.tld/attic/`
-# not `https://domain.tld/attic`).
+# The API endpoint _must_ end with a slash (e.g., `https://domain.tld/bank/`
+# not `https://domain.tld/bank`).
 #api-endpoint = "https://your.domain.tld/"
 
 # The maximum size of the upload info JSON, in bytes.
@@ -122,7 +122,7 @@ type = "zstd"
 # to specify the interval, like "1 day".
 #
 # If zero, automatic garbage collection is disabled, but
-# it can still be run manually with `atticd --mode garbage-collector-once`.
+# it can still be run manually with `bank serve --mode garbage-collector-once`.
 interval = "12 hours"
 
 # Default retention period
@@ -154,13 +154,13 @@ interval = "12 hours"
 # JWT RS256 secret key
 #
 # Set this to the base64-encoded private half of an RSA PEM PKCS1 key.
-# You can also set it via the `ATTIC_SERVER_TOKEN_RS256_SECRET_BASE64`
+# You can also set it via the `BANK_SERVER_TOKEN_RS256_SECRET_BASE64`
 # environment variable.
 token-rs256-secret-base64 = "%token_rs256_secret_base64%"
 
 # JWT HS256 secret key
 #
 # Set this to the base64-encoded HMAC secret key.
-# You can also set it via the `ATTIC_SERVER_TOKEN_HS256_SECRET_BASE64`
+# You can also set it via the `BANK_SERVER_TOKEN_HS256_SECRET_BASE64`
 # environment variable.
 #token-hs256-secret-base64 = ""

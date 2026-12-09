@@ -6,11 +6,11 @@ use std::path::PathBuf;
 
 use displaydoc::Display;
 
-pub type AtticResult<T> = Result<T, AtticError>;
+pub type BankResult<T> = Result<T, BankError>;
 
 /// An error.
 #[derive(Debug, Display)]
-pub enum AtticError {
+pub enum BankError {
     /// Invalid store path {path:?}: {reason}
     InvalidStorePath { path: PathBuf, reason: &'static str },
 
@@ -39,7 +39,7 @@ pub enum AtticError {
     CxxError { exception: String },
 }
 
-impl AtticError {
+impl BankError {
     pub fn name(&self) -> &'static str {
         match self {
             Self::InvalidStorePath { .. } => "InvalidStorePath",
@@ -54,10 +54,10 @@ impl AtticError {
     }
 }
 
-impl StdError for AtticError {}
+impl StdError for BankError {}
 
 #[cfg(feature = "nix_store")]
-impl From<cxx::Exception> for AtticError {
+impl From<cxx::Exception> for BankError {
     fn from(exception: cxx::Exception) -> Self {
         Self::CxxError {
             exception: exception.what().to_string(),
@@ -65,19 +65,19 @@ impl From<cxx::Exception> for AtticError {
     }
 }
 
-impl From<io::Error> for AtticError {
+impl From<io::Error> for BankError {
     fn from(error: io::Error) -> Self {
         Self::IoError { error }
     }
 }
 
-impl From<super::signing::Error> for AtticError {
+impl From<super::signing::Error> for BankError {
     fn from(error: super::signing::Error) -> Self {
         Self::SigningError(error)
     }
 }
 
-impl From<super::hash::Error> for AtticError {
+impl From<super::hash::Error> for BankError {
     fn from(error: super::hash::Error) -> Self {
         Self::HashError(error)
     }

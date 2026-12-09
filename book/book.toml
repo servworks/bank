@@ -2,7 +2,7 @@
 authors = ["Zhaofeng Li", "Trim Bresilla"]
 language = "en"
 src = "src"
-title = "Attic"
+title = "Bank"
 
 [output.html]
 default-theme = "navy"

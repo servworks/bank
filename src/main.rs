@@ -5,13 +5,13 @@ use anyhow::{Result, anyhow};
 use clap::{CommandFactory, Parser, Subcommand};
 use clap_complete::Shell;
 
-use attic::client;
-use attic::client::command::{
+use bank::client;
+use bank::client::command::{
     cache::Cache, get_closure::GetClosure, login::Login, push::Push, r#use::Use,
     watch_store::WatchStore,
 };
-use attic::server::admin::{self, AdminCommand};
-use attic::server::serve::{self, ServeArgs};
+use bank::server::admin::{self, AdminCommand};
+use bank::server::serve::{self, ServeArgs};
 
 #[derive(Debug, Parser)]
 #[clap(version, about = "Nix binary cache server and CLI")]
@@ -27,7 +27,7 @@ struct Opts {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Run the Attic binary cache server.
+    /// Run the Bank binary cache server.
     Serve(ServeArgs),
     /// Server administration utilities.
     Admin {
@@ -85,6 +85,6 @@ fn gen_completions(shell: Option<String>) -> Result<()> {
         .ok_or_else(|| anyhow!("Must specify a shell."))?
         .parse()
         .map_err(|e: String| anyhow!("{e}"))?;
-    clap_complete::generate(shell, &mut Opts::command(), "attic", &mut std::io::stdout());
+    clap_complete::generate(shell, &mut Opts::command(), "bank", &mut std::io::stdout());
     Ok(())
 }

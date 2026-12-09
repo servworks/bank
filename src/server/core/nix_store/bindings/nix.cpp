@@ -8,7 +8,7 @@
 // Rust types directly where possible, so that the interfaces are
 // satisfying to use from the Rust side via cxx.rs.
 
-#include "attic/src/server/core/nix_store/bindings/nix.hpp"
+#include "bank/src/server/core/nix_store/bindings/nix.hpp"
 
 static std::mutex g_init_nix_mutex;
 static bool g_init_nix_done = false;
@@ -148,7 +148,7 @@ void CNixStore::nar_from_path(RVec<unsigned char> base_name, RBox<AsyncWriteSend
 	nix::StorePath store_path(sv);
 
 	// exceptions will be thrown into Rust
-#ifdef ATTIC_VARIANT_LIX
+#ifdef BANK_VARIANT_LIX
 	sink << this->store->narFromPath(store_path);
 #else
 	this->store->narFromPath(store_path, sink);

@@ -7,7 +7,7 @@ use displaydoc::Display;
 use serde::{Deserialize, Serialize, de, ser};
 use sha2::{Digest, Sha256};
 
-use crate::server::core::error::AtticResult;
+use crate::server::core::error::BankResult;
 
 /// A hash.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,7 +49,7 @@ impl Hash {
     }
 
     /// Parses a typed representation of a hash.
-    pub fn from_typed(s: &str) -> AtticResult<Self> {
+    pub fn from_typed(s: &str) -> BankResult<Self> {
         let colon = s.find(':').ok_or(Error::NoColonSeparator)?;
 
         let (typ, rest) = s.split_at(colon);
@@ -71,7 +71,7 @@ impl Hash {
 
     /// Returns the hash in hexadecimal format, with the hash type prepended.
     ///
-    /// This is the canonical representation of hashes in the Attic database.
+    /// This is the canonical representation of hashes in the Bank database.
     pub fn to_typed_base16(&self) -> String {
         format!("{}:{}", self.hash_type(), hex::encode(self.data()))
     }
@@ -118,7 +118,7 @@ impl Serialize for Hash {
 }
 
 /// Decodes a base16 or base32 encoded hash containing a specified number of bytes.
-fn decode_hash(s: &str, typ: &'static str, expected_bytes: usize) -> AtticResult<Vec<u8>> {
+fn decode_hash(s: &str, typ: &'static str, expected_bytes: usize) -> BankResult<Vec<u8>> {
     let base16_len = expected_bytes * 2;
     let base32_len = (expected_bytes * 8 - 1) / 5 + 1;
 

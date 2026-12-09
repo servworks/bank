@@ -22,30 +22,30 @@ use crate::server::storage::{LocalStorageConfig, S3StorageConfig};
 
 /// Application prefix in XDG base directories.
 ///
-/// This will be concatenated into `$XDG_CONFIG_HOME/attic`.
-const XDG_PREFIX: &str = "attic";
+/// This will be concatenated into `$XDG_CONFIG_HOME/bank`.
+const XDG_PREFIX: &str = "bank";
 
 /// Environment variable storing the Base64-encoded TOML configuration.
 ///
 /// This is useful for deploying to certain application platforms like Fly.io
-const ENV_CONFIG_BASE64: &str = "ATTIC_SERVER_CONFIG_BASE64";
+const ENV_CONFIG_BASE64: &str = "BANK_SERVER_CONFIG_BASE64";
 
 /// Environment variable storing the base64-encoded HMAC secret (used for signing and verifying
 /// received JWTs).
-const ENV_TOKEN_HS256_SECRET_BASE64: &str = "ATTIC_SERVER_TOKEN_HS256_SECRET_BASE64";
+const ENV_TOKEN_HS256_SECRET_BASE64: &str = "BANK_SERVER_TOKEN_HS256_SECRET_BASE64";
 
 /// Environment variable storing the base64-encoded RSA PEM PKCS1 private key (used for signing and
 /// verifying received JWTs).
-const ENV_TOKEN_RS256_SECRET_BASE64: &str = "ATTIC_SERVER_TOKEN_RS256_SECRET_BASE64";
+const ENV_TOKEN_RS256_SECRET_BASE64: &str = "BANK_SERVER_TOKEN_RS256_SECRET_BASE64";
 
 /// Environment variable storing the base64-encoded RSA PEM PKCS1 public key (used for verifying
 /// received JWTs only).
-const ENV_TOKEN_RS256_PUBKEY_BASE64: &str = "ATTIC_SERVER_TOKEN_RS256_PUBKEY_BASE64";
+const ENV_TOKEN_RS256_PUBKEY_BASE64: &str = "BANK_SERVER_TOKEN_RS256_PUBKEY_BASE64";
 
 /// Environment variable storing the database connection string.
-const ENV_DATABASE_URL: &str = "ATTIC_SERVER_DATABASE_URL";
+const ENV_DATABASE_URL: &str = "BANK_SERVER_DATABASE_URL";
 
-/// Configuration for the Attic Server.
+/// Configuration for the Bank Server.
 #[derive(Clone, Deserialize, derive_more::Debug)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -69,8 +69,8 @@ pub struct Config {
     /// API endpoint is synthesized from the client's `Host` header which may
     /// be insecure.
     ///
-    /// The API endpoint _must_ end with a slash (e.g., `https://domain.tld/attic/`
-    /// not `https://domain.tld/attic`).
+    /// The API endpoint _must_ end with a slash (e.g., `https://domain.tld/bank/`
+    /// not `https://domain.tld/bank`).
     #[serde(rename = "api-endpoint")]
     pub api_endpoint: Option<String>,
 
@@ -241,7 +241,7 @@ pub enum StorageConfig {
 /// since the cutpoints will be different. As a result, the
 /// deduplication ratio will suffer for a while after the change.
 ///
-/// `atticadm test-chunking` provides a way to test chunking
+/// `bank admin test-chunking` provides a way to test chunking
 /// on a set of files so you can fine-tune the values.
 #[derive(Debug, Clone, Deserialize)]
 pub struct ChunkingConfig {
@@ -277,7 +277,7 @@ pub struct CompressionConfig {
 
     /// Compression level.
     ///
-    /// If unspecified, Attic will choose a default one.
+    /// If unspecified, Bank will choose a default one.
     pub level: Option<i32>,
 }
 
@@ -307,7 +307,7 @@ pub struct GarbageCollectionConfig {
     /// The frequency to run garbage collection at.
     ///
     /// If zero, automatic garbage collection is disabled, but
-    /// it can still be run manually with `atticd --mode garbage-collector-once`.
+    /// it can still be run manually with `bank serve --mode garbage-collector-once`.
     #[serde(with = "humantime_serde", default = "default_gc_interval")]
     pub interval: Duration,
 

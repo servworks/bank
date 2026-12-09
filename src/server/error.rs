@@ -11,7 +11,7 @@ use displaydoc::Display;
 use serde::Serialize;
 use tracing_error::SpanTrace;
 
-use crate::server::core::error::AtticError;
+use crate::server::core::error::BankError;
 
 pub type ServerResult<T> = Result<T, ServerError>;
 
@@ -73,7 +73,7 @@ pub enum ErrorKind {
     RequestError(AnyError),
 
     /// Error from the common components.
-    AtticError(AtticError),
+    BankError(BankError),
 }
 
 #[derive(Serialize)]
@@ -119,9 +119,9 @@ impl From<ErrorKind> for ServerError {
     }
 }
 
-impl From<AtticError> for ServerError {
-    fn from(error: AtticError) -> Self {
-        ErrorKind::AtticError(error).into()
+impl From<BankError> for ServerError {
+    fn from(error: BankError) -> Self {
+        ErrorKind::BankError(error).into()
     }
 }
 
@@ -141,7 +141,7 @@ impl IntoResponse for ServerError {
             ErrorKind::DatabaseError(_)
                 | ErrorKind::StorageError(_)
                 | ErrorKind::ManifestSerializationError(_)
-                | ErrorKind::AtticError(_)
+                | ErrorKind::BankError(_)
         ) {
             tracing::error!("{}", self);
         }
@@ -178,7 +178,7 @@ impl ErrorKind {
             Self::CacheAlreadyExists => "CacheAlreadyExists",
             Self::InvalidCompressionType { .. } => "InvalidCompressionType",
             Self::IncompleteNar => "IncompleteNar",
-            Self::AtticError(e) => e.name(),
+            Self::BankError(e) => e.name(),
             Self::DatabaseError(_) => "DatabaseError",
             Self::StorageError(_) => "StorageError",
             Self::ManifestSerializationError(_) => "ManifestSerializationError",

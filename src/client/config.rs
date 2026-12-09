@@ -1,8 +1,8 @@
 //! Client configurations.
 //!
-//! Configuration files are stored under `$XDG_CONFIG_HOME/attic/config.toml`.
+//! Configuration files are stored under `$XDG_CONFIG_HOME/bank/config.toml`.
 //! We automatically write modified configurations back for a good end-user
-//! experience (e.g., `attic login`).
+//! experience (e.g., `bank login`).
 
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions, Permissions, read_to_string};
@@ -19,8 +19,8 @@ use crate::client::cache::{CacheName, CacheRef, ServerName};
 
 /// Application prefix in XDG base directories.
 ///
-/// This will be concatenated into `$XDG_CONFIG_HOME/attic`.
-const XDG_PREFIX: &str = "attic";
+/// This will be concatenated into `$XDG_CONFIG_HOME/bank`.
+const XDG_PREFIX: &str = "bank";
 
 /// The permission the configuration file should have.
 const FILE_MODE: u32 = 0o600;

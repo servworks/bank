@@ -1,15 +1,15 @@
 //! Guided out-of-box experience.
 //!
-//! This performs automatic setup for people running `atticd`
+//! This performs automatic setup for people running `bank serve`
 //! directly without specifying any configurations. The goal is
-//! to let them quickly have a taste of Attic with a config
+//! to let them quickly have a taste of Bank with a config
 //! template that provide guidance for them to achieve a more
 //! permanent setup.
 //!
 //! Paths:
-//! - Config: `~/.config/attic/server.yaml`
-//! - SQLite: `~/.local/share/attic/server.db`
-//! - NARs: `~/.local/share/attic/storage`
+//! - Config: `~/.config/bank/server.toml`
+//! - SQLite: `~/.local/share/bank/server.db`
+//! - NARs: `~/.local/share/bank/storage`
 
 use anyhow::Result;
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64_STANDARD};
@@ -80,7 +80,7 @@ pub async fn run_oobe() -> Result<()> {
 
     eprintln!();
     eprintln!("-----------------");
-    eprintln!("Welcome to Attic!");
+    eprintln!("Welcome to Bank!");
     eprintln!();
     eprintln!("A simple setup using SQLite and local storage has been configured for you in:");
     eprintln!();
@@ -88,11 +88,11 @@ pub async fn run_oobe() -> Result<()> {
     eprintln!();
     eprintln!("Run the following command to log into this server:");
     eprintln!();
-    eprintln!("    attic login local http://localhost:8080 {root_token}");
+    eprintln!("    bank login local http://localhost:8080 {root_token}");
     eprintln!();
     eprintln!("Documentations and guides:");
     eprintln!();
-    eprintln!("    https://docs.attic.rs");
+    eprintln!("    https://docs.bank.rs");
     eprintln!();
     eprintln!("Enjoy!");
     eprintln!("-----------------");

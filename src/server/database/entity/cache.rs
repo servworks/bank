@@ -3,7 +3,7 @@
 use sea_orm::entity::prelude::*;
 
 use super::Json;
-use crate::server::core::error::AtticResult;
+use crate::server::core::error::BankResult;
 use crate::server::core::signing::NixKeypair;
 
 pub type CacheModel = Model;
@@ -58,7 +58,7 @@ pub enum Relation {
 }
 
 impl Model {
-    pub fn keypair(&self) -> AtticResult<NixKeypair> {
+    pub fn keypair(&self) -> BankResult<NixKeypair> {
         self.keypair.parse::<NixKeypair>()
     }
 }

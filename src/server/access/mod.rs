@@ -1,6 +1,6 @@
 //! Access control.
 //!
-//! See [attic_token] for more details.
+//! See [crate::server::token] for more details.
 
 pub mod http;
 

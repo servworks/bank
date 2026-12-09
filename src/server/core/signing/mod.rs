@@ -30,7 +30,7 @@ use base64::{DecodeError, Engine, engine::general_purpose::STANDARD as BASE64_ST
 use displaydoc::Display;
 use ed25519_compact::{Error as SignatureError, KeyPair, PublicKey, Signature};
 
-use crate::server::core::error::AtticResult;
+use crate::server::core::error::BankResult;
 
 #[cfg(test)]
 mod tests;
@@ -95,7 +95,7 @@ pub enum Error {
 
 impl NixKeypair {
     /// Generates a new keypair.
-    pub fn generate(name: &str) -> AtticResult<Self> {
+    pub fn generate(name: &str) -> BankResult<Self> {
         // TODO: Make this configurable?
         let keypair = KeyPair::generate();
 
@@ -113,7 +113,7 @@ impl NixKeypair {
     /// key and the public key, in that order.
     ///
     /// For example, it can look like:
-    ///     attic-test:msdoldbtlongtt0/xkzmcbqihd7yvy8iomajqhnkutsl3b1pyyyc0mgg2rs0ttzzuyuk9rb2zphvtpes71mlha==
+    ///     bank-test:msdoldbtlongtt0/xkzmcbqihd7yvy8iomajqhnkutsl3b1pyyyc0mgg2rs0ttzzuyuk9rb2zphvtpes71mlha==
     pub fn export_keypair(&self) -> String {
         format!("{}:{}", self.name, BASE64_STANDARD.encode(*self.keypair))
     }
@@ -121,7 +121,7 @@ impl NixKeypair {
     /// Returns the canonical representation of the public key.
     ///
     /// For example, it can look like:
-    ///     attic-test:C929acssgtJoINkUtLbc81GFJPUW9maR77TxEu9ZpRw=
+    ///     bank-test:C929acssgtJoINkUtLbc81GFJPUW9maR77TxEu9ZpRw=
     pub fn export_public_key(&self) -> String {
         format!("{}:{}", self.name, BASE64_STANDARD.encode(*self.keypair.pk))
     }
@@ -141,7 +141,7 @@ impl NixKeypair {
     }
 
     /// Verifies a message.
-    pub fn verify(&self, message: &[u8], signature: &str) -> AtticResult<()> {
+    pub fn verify(&self, message: &[u8], signature: &str) -> BankResult<()> {
         let (_, bytes) = decode_string(signature, "signature", Signature::BYTES, Some(&self.name))?;
 
         let bytes: [u8; Signature::BYTES] = bytes.try_into().unwrap();
@@ -155,10 +155,10 @@ impl NixKeypair {
 }
 
 impl FromStr for NixKeypair {
-    type Err = crate::server::core::error::AtticError;
+    type Err = crate::server::core::error::BankError;
 
     /// Imports an existing keypair from its canonical representation.
-    fn from_str(keypair: &str) -> AtticResult<Self> {
+    fn from_str(keypair: &str) -> BankResult<Self> {
         let (name, bytes) = decode_string(keypair, "keypair", KeyPair::BYTES, None)?;
 
         let keypair = KeyPair::from_slice(&bytes).map_err(Error::SignatureError)?;
@@ -193,10 +193,10 @@ impl Serialize for NixKeypair {
 }
 
 impl FromStr for NixPublicKey {
-    type Err = crate::server::core::error::AtticError;
+    type Err = crate::server::core::error::BankError;
 
     /// Imports an existing public key from its canonical representation.
-    fn from_str(public_key: &str) -> AtticResult<Self> {
+    fn from_str(public_key: &str) -> BankResult<Self> {
         let (name, bytes) = decode_string(public_key, "public key", PublicKey::BYTES, None)?;
 
         let public = PublicKey::from_slice(&bytes).map_err(Error::SignatureError)?;
@@ -212,13 +212,13 @@ impl NixPublicKey {
     /// Returns the Nix-compatible textual representation of the public key.
     ///
     /// For example, it can look like:
-    ///     attic-test:C929acssgtJoINkUtLbc81GFJPUW9maR77TxEu9ZpRw=
+    ///     bank-test:C929acssgtJoINkUtLbc81GFJPUW9maR77TxEu9ZpRw=
     pub fn export(&self) -> String {
         format!("{}:{}", self.name, BASE64_STANDARD.encode(*self.public))
     }
 
     /// Verifies a message.
-    pub fn verify(&self, message: &[u8], signature: &str) -> AtticResult<()> {
+    pub fn verify(&self, message: &[u8], signature: &str) -> BankResult<()> {
         let (_, bytes) = decode_string(signature, "signature", Signature::BYTES, Some(&self.name))?;
 
         let bytes: [u8; Signature::BYTES] = bytes.try_into().unwrap();
@@ -233,7 +233,7 @@ impl NixPublicKey {
 /// Validates the name/label of a signing key.
 ///
 /// A valid name cannot be empty and must not contain colons (:).
-fn validate_name(name: &str) -> AtticResult<()> {
+fn validate_name(name: &str) -> BankResult<()> {
     if name.is_empty() || name.find(':').is_some() {
         Err(Error::InvalidSigningKeyName(name.to_string()).into())
     } else {
@@ -247,7 +247,7 @@ fn decode_string<'s>(
     usage: &'static str,
     expected_payload_length: usize,
     expected_name: Option<&str>,
-) -> AtticResult<(&'s str, Vec<u8>)> {
+) -> BankResult<(&'s str, Vec<u8>)> {
     let colon = s.find(':').ok_or(Error::NoColonSeparator)?;
 
     let (name, colon_and_payload) = s.split_at(colon);

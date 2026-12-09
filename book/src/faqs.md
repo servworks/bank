@@ -5,11 +5,11 @@
 ## Does it replace [Cachix](https://www.cachix.org)?
 
 No, it does not.
-Cachix is an awesome product and the direct inspiration for the user experience of Attic.
-It works at a much larger scale than Attic and is a proven solution.
+Cachix is an awesome product and the direct inspiration for the user experience of Bank.
+It works at a much larger scale than Bank and is a proven solution.
 Numerous open-source projects in the Nix community (including mine!) use Cachix to share publicly-available binaries.
 
-Attic can be thought to provide a similar user experience at a much smaller scale (personal or team use).
+Bank can be thought to provide a similar user experience at a much smaller scale (personal or team use).
 
 ## What happens if a user uploads a path that is already in the global cache?
 
@@ -29,7 +29,7 @@ Path metadata (store path, references, deriver, etc.) are associated with the lo
 ## How is authentication handled?
 
 Authentication is done via signed JWTs containing the allowed permissions.
-Each instance of `atticd --mode api-server` is stateless.
+Each instance of `bankd --mode api-server` is stateless.
 This design may be revisited later, with option for a more stateful method of authentication.
 
 ## On what granularity is deduplication done?
@@ -39,7 +39,7 @@ During an upload, the NAR file is split into chunks using the [FastCDC algorithm
 Identical chunks are only stored once in the storage backend.
 If an identical NAR exists in the Global NAR Store, chunking is skipped and the NAR is directly deduplicated.
 
-During a download, `atticd` reassembles the entire NAR from constituent chunks by streaming from the storage backend.
+During a download, `bankd` reassembles the entire NAR from constituent chunks by streaming from the storage backend.
 
 Data chunking is optional and can be disabled entirely for NARs smaller than a threshold.
 When chunking is disabled, all new NARs are uploaded as a single chunk and NAR-level deduplication is still in effect.
@@ -53,15 +53,15 @@ By chunking the entire NAR, it's possible to configure the average chunk size to
 This is also the approach [`casync`](https://github.com/systemd/casync) has taken.
 
 You may have heard that [the Tvix store protocol](https://flokli.de/posts/2022-06-30-store-protocol/) chunks individual files instead of the NAR.
-The design of Attic is driven by the desire to effectively utilize existing platforms with practical limitations, while looking forward to the future.
+The design of Bank is driven by the desire to effectively utilize existing platforms with practical limitations, while looking forward to the future.
 
 ## What happens if a chunk is corrupt/missing?
 
 When a chunk is deleted from the database, all dependent `.nar` will be deleted.
 
-At the moment, Attic cannot automatically detect when a chunk is corrupt or missing.
+At the moment, Bank cannot automatically detect when a chunk is corrupt or missing.
 Correctly distinguishing between transient and persistent failures is difficult.
-The `atticadm` utility will have the functionality to kill/delete bad chunks.
+The `bankadm` utility will have the functionality to kill/delete bad chunks.
 
 ## How is compression handled?
 
