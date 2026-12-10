@@ -1,6 +1,6 @@
 # Deploying to NixOS
 
-Bank provides [a NixOS module](https://github.com/servworks/bank/blob/main/nix/bankd.nix) that allows you to deploy the Bank Server on a NixOS machine.
+Bank provides [a NixOS module](https://github.com/servworks/bank/blob/main/nix/module.nix) that allows you to deploy the Bank Server on a NixOS machine.
 
 ## Prerequisites
 
@@ -29,8 +29,8 @@ Ensure the file is only accessible by root.
 
 You can import the module in one of two ways:
 
-- Ad-hoc: Import the `nix/bankd.nix` from [the repository](https://github.com/servworks/bank).
-- Flakes: Add `github:servworks/bank` as an input, then import `bank.nixosModules.bankd`.
+- Ad-hoc: Import the `nix/module.nix` from [the repository](https://github.com/servworks/bank).
+- Flakes: Add `github:servworks/bank` as an input, then import `bank.nixosModules.bank`.
 
 ## Configuration
 
@@ -38,11 +38,11 @@ You can import the module in one of two ways:
 
 ```nix
 {
-  services.bankd = {
+  services.bank = {
     enable = true;
 
     # Replace with absolute path to your environment file
-    environmentFile = "/etc/bankd.env";
+    environmentFile = "/etc/bank.env";
 
     settings = {
       listen = "[::]:8080";
@@ -81,5 +81,5 @@ It's highly recommended to place it behind a reverse proxy like [NGINX](https://
 
 ## Operations
 
-The NixOS module installs the `bankd-bankadm` wrapper which runs the `bankadm` command as the `bankd` user.
-Use this command to [generate new tokens](../../reference/bankadm-cli.md#bankadm-make-token) to be distributed to users.
+The NixOS module installs the `bank-admin` wrapper which runs the `bank admin` command as the `bank` user.
+Use this command to [generate new tokens](../../reference/bank-cli.md#bank-admin-make-token) to be distributed to users.

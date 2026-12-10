@@ -9,7 +9,7 @@ self:
 let
   inherit (lib) types;
 
-  cfg = config.services.bankd;
+  cfg = config.services.bank;
 
   format = pkgs.formats.toml { };
 
@@ -27,18 +27,18 @@ let
         cat <$configFile >$out
       '';
 
-  bankAdminShim = pkgs.writeShellScript "bank-admin" ''
-    if [ -n "$BANKADM_PWD" ]; then
-      cd "$BANKADM_PWD"
+  bankAdminShim = pkgs.writeShellScript "bank-admin-shim" ''
+    if [ -n "$BANK_ADMIN_PWD" ]; then
+      cd "$BANK_ADMIN_PWD"
       if [ "$?" != "0" ]; then
-        >&2 echo "Warning: Failed to change directory to $BANKADM_PWD"
+        >&2 echo "Warning: Failed to change directory to $BANK_ADMIN_PWD"
       fi
     fi
 
     exec ${cfg.package}/bin/bank admin -f ${checkedConfigFile} "$@"
   '';
 
-  bankAdminWrapper = pkgs.writeShellScriptBin "bankd-bankadm" ''
+  bankAdminWrapper = pkgs.writeShellScriptBin "bank-admin" ''
     exec systemd-run \
       --quiet \
       --pipe \
@@ -49,7 +49,7 @@ let
       --property=EnvironmentFile=${cfg.environmentFile} \
       --property=DynamicUser=yes \
       --property=User=${cfg.user} \
-      --property=Environment=BANKADM_PWD=$(pwd) \
+      --property=Environment=BANK_ADMIN_PWD=$(pwd) \
       --working-directory / \
       -- \
       ${bankAdminShim} "$@"
@@ -69,12 +69,12 @@ let
 in
 {
   imports = [
-    (lib.mkRenamedOptionModule [ "services" "bankd" "credentialsFile" ] [ "services" "bankd" "environmentFile" ])
+    (lib.mkRenamedOptionModule [ "services" "bank" "credentialsFile" ] [ "services" "bank" "environmentFile" ])
   ];
 
   options = {
-    services.bankd = {
-      enable = lib.mkEnableOption "the bankd, the Nix Binary Cache server";
+    services.bank = {
+      enable = lib.mkEnableOption "bank, the Nix Binary Cache server";
 
       package = lib.mkOption {
         type = types.package;
@@ -99,7 +99,7 @@ in
           The user under which bank runs.
         '';
         type = types.str;
-        default = "bankd";
+        default = "bank";
       };
 
       group = lib.mkOption {
@@ -107,12 +107,12 @@ in
           The group under which bank runs.
         '';
         type = types.str;
-        default = "bankd";
+        default = "bank";
       };
 
       settings = lib.mkOption {
         description = ''
-          Structured configurations of bankd.
+          Structured configurations of bank.
         '';
         type = format.type;
         default = { }; # setting defaults here does not compose well
@@ -120,13 +120,13 @@ in
 
       configFile = lib.mkOption {
         description = ''
-          Path to an existing bankd configuration file.
+          Path to an existing bank configuration file.
 
-          By default, it's generated from `services.bankd.settings`.
+          By default, it's generated from `services.bank.settings`.
         '';
         type = types.path;
         default = format.generate "server.toml" cfg.settings;
-        defaultText = "generated from `services.bankd.settings`";
+        defaultText = "generated from `services.bank.settings`";
       };
 
       mode = lib.mkOption {
@@ -168,37 +168,37 @@ in
       {
         assertion = cfg.environmentFile != null;
         message = ''
-          <option>services.bankd.environmentFile</option> is not set.
+          <option>services.bank.environmentFile</option> is not set.
 
           Run `openssl genrsa -traditional -out private_key.pem 4096 | base64 -w0` and create a file with the following contents:
 
           BANK_SERVER_TOKEN_RS256_SECRET_BASE64="output from command"
 
-          Then, set `services.bankd.environmentFile` to the quoted absolute path of the file.
+          Then, set `services.bank.environmentFile` to the quoted absolute path of the file.
         '';
       }
       {
         assertion = !lib.isStorePath cfg.environmentFile;
         message = ''
-          <option>services.bankd.environmentFile</option> points to a path in the Nix store. The Nix store is globally readable.
+          <option>services.bank.environmentFile</option> points to a path in the Nix store. The Nix store is globally readable.
 
           You should use a quoted absolute path to prevent leaking secrets in the Nix store.
         '';
       }
     ];
 
-    services.bankd.settings = {
-      database.url = lib.mkDefault "sqlite:///var/lib/bankd/server.db?mode=rwc";
+    services.bank.settings = {
+      database.url = lib.mkDefault "sqlite:///var/lib/bank/server.db?mode=rwc";
 
       # "storage" is internally tagged
       # if the user sets something the whole thing must be replaced
       storage = lib.mkDefault {
         type = "local";
-        path = "/var/lib/bankd/storage";
+        path = "/var/lib/bank/storage";
       };
     };
 
-    systemd.services.bankd = {
+    systemd.services.bank = {
       wantedBy = [ "multi-user.target" ];
       after = [ "network-online.target" ] ++ lib.optionals hasLocalPostgresDB [ "postgresql.service" ];
       requires = lib.optionals hasLocalPostgresDB [ "postgresql.service" ];
@@ -207,7 +207,7 @@ in
       serviceConfig = {
         ExecStart = "${cfg.package}/bin/bank serve -f ${checkedConfigFile} --mode ${cfg.mode}";
         EnvironmentFile = cfg.environmentFile;
-        StateDirectory = "bankd"; # for usage with local storage and sqlite
+        StateDirectory = "bank"; # for usage with local storage and sqlite
         DynamicUser = true;
         User = cfg.user;
         Group = cfg.group;
@@ -236,7 +236,7 @@ in
         ReadWritePaths =
           let
             path = cfg.settings.storage.path;
-            isDefaultStateDirectory = path == "/var/lib/bankd" || lib.hasPrefix "/var/lib/bankd/" path;
+            isDefaultStateDirectory = path == "/var/lib/bank" || lib.hasPrefix "/var/lib/bank/" path;
           in
           lib.optionals (cfg.settings.storage.type or "" == "local" && !isDefaultStateDirectory) [ path ];
         RemoveIPC = true;

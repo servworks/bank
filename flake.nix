@@ -25,8 +25,8 @@
         bank = self.packages.${system}.bank;
       });
 
-      nixosModules.bankd = import ./nix/bankd.nix self;
-      nixosModules.default = self.nixosModules.bankd;
+      nixosModules.bank = import ./nix/module.nix self;
+      nixosModules.default = self.nixosModules.bank;
 
       devShells = forAllSystems (system:
         let pkgs = import nixpkgs { inherit system; };

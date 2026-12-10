@@ -111,6 +111,9 @@ use crate::server::core::cache::{CacheName, CacheNamePattern};
 /// Also change the `#[serde(rename)]` below if you change this.
 pub const CLAIM_NAMESPACE: &str = "https://jwt.bank.rs/v1";
 
+/// Legacy Attic claim namespace accepted during token verification.
+pub const LEGACY_CLAIM_NAMESPACE: &str = "https://jwt.attic.rs/v1";
+
 macro_rules! require_permission_function {
     ($name:ident, $descr:literal, $member:ident) => {
         pub fn $name(&self) -> Result<()> {
@@ -136,7 +139,7 @@ pub struct Token(JWTClaims<TokenClaims>);
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct TokenClaims {
     /// Bank namespace.
-    #[serde(rename = "https://jwt.bank.rs/v1")]
+    #[serde(rename = "https://jwt.bank.rs/v1", alias = "https://jwt.attic.rs/v1")]
     bank_ns: BankAccess,
 }
 

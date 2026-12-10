@@ -6,6 +6,9 @@ let
   commands = {
     bank = [
       null
+      "serve"
+      "admin"
+      "admin make-token"
       "login"
       "use"
       "push"
@@ -15,13 +18,6 @@ let
       "cache configure"
       "cache destroy"
       "cache info"
-    ];
-    bankd = [
-      null
-    ];
-    bankadm = [
-      null
-      "make-token"
     ];
   };
   renderMarkdown = name: subcommands: ''

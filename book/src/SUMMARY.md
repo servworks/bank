@@ -9,5 +9,3 @@
 - [FAQs](./faqs.md)
 - [Reference](./reference/README.md)
     - [bank](./reference/bank-cli.md)
-    - [bankd](./reference/bankd-cli.md)
-    - [bankadm](./reference/bankadm-cli.md)

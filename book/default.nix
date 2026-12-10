@@ -29,8 +29,6 @@ in stdenv.mkDerivation {
     }
 
     emitColorizedHelp bank
-    emitColorizedHelp bankd
-    emitColorizedHelp bankadm
 
     mdbook build -d ./build
     cp -r ./build $out

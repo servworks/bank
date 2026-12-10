@@ -1,15 +1,15 @@
 # Tutorial
 
-Let's spin up Bank in just 15 minutes (yes, it works on macOS too!):
+Let's spin up Bank in just 15 minutes:
 
 ```bash
-$ nix shell github:zhaofengli/bank
+$ nix shell github:servworks/bank
 ```
 
-Simply run `bankd` to start the server in monolithic mode with a SQLite database and local storage:
+Simply run `bank serve` to start the server in monolithic mode with a SQLite database and local storage:
 
 ```console
-$ bankd
+$ bank serve
 Bank Server 0.1.0 (release)
 
 -----------------
@@ -39,11 +39,11 @@ Listening on [::]:8080...
 
 ## Cache Creation
 
-`bankd` is the server, and `bank` is the client.
+`bank serve` runs the server, and `bank` subcommands act as the client.
 We can now log in and create a cache:
 
 ```console
-# Copy and paste from the bankd output
+# Copy and paste from the bank serve output
 $ bank login local http://localhost:8080 eyJ...
 ✍️ Configuring server "local"
 
@@ -95,12 +95,12 @@ Note that to pull into the actual Nix Store, your user must be considered [trust
 ## Access Control
 
 Bank performs stateless authentication using signed JWT tokens which contain permissions.
-The root token printed out by `bankd` is all-powerful and should not be shared.
+The root token printed out by `bank serve` is all-powerful and should not be shared.
 
 Let's create another token that can only access the `hello` cache:
 
 ```console
-$ bankadm make-token --sub alice --validity '3 months' --pull hello --push hello
+$ bank admin make-token --sub alice --validity '3 months' --pull hello --push hello
 eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9...
 ```
 
@@ -108,7 +108,7 @@ Let's say Alice wants to have her own caches.
 Instead of creating caches for her, we can let her do it herself:
 
 ```console
-$ bankadm make-token --sub alice --validity '3 months' --pull 'alice-*' --push 'alice-*' --create-cache 'alice-*'
+$ bank admin make-token --sub alice --validity '3 months' --pull 'alice-*' --push 'alice-*' --create-cache 'alice-*'
 eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9...
 ```
 
@@ -144,7 +144,7 @@ Now the retention period is only one second.
 Instead of waiting for the periodic garbage collection to occur (see `server.toml`), let's trigger it manually:
 
 ```bash
-bankd --mode garbage-collector-once
+bank serve --mode garbage-collector-once
 ```
 
 Now the store path doesn't exist on the cache anymore!
@@ -197,11 +197,11 @@ In just a few commands, we have:
 
 > Note: Bank is an early prototype and everything is subject to change! It may be full of holes and APIs may be changed without backward-compatibility. You might even be required to reset the entire database. I would love to have people give it a try, but please keep that in mind ️:)
 
-For a less temporary setup, you can set up `bankd` with PostgreSQL and S3.
+For a less temporary setup, you can set up `bank serve` with PostgreSQL and S3.
 You should also place it behind a load balancer like NGINX to provide HTTPS.
 Take a look at `~/.config/bank/server.toml` to see what you can configure!
 
-While it's easy to get started by running `bankd` in monolithic mode, for production use it's best to run different components of `bankd` separately with `--mode`:
+While it's easy to get started by running `bank serve` in monolithic mode, for production use it's best to run different components of `bank serve` separately with `--mode`:
 
 - `api-server`: Stateless and can be replicated.
 - `garbage-collector`: Performs periodic garbage collection. Cannot be replicated.
