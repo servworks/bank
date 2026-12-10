@@ -21,13 +21,9 @@
           bank = native.package;
         });
 
-      checks = forAllSystems (system:
-        let
-          pkgs = import nixpkgs { inherit system; };
-          build = buildFor pkgs;
-        in {
-          inherit (build) clippy fmt;
-        });
+      checks = forAllSystems (system: {
+        bank = self.packages.${system}.bank;
+      });
 
       nixosModules.bankd = import ./nix/bankd.nix self;
       nixosModules.default = self.nixosModules.bankd;

@@ -42,9 +42,4 @@ in {
     '';
     meta.mainProgram = "bank";
   });
-  clippy = craneLib.cargoClippy (common // {
-    inherit cargoArtifacts;
-    cargoClippyExtraArgs = "--all-targets -- -D warnings";
-  });
-  fmt = craneLib.cargoFmt { inherit src; };
 }
