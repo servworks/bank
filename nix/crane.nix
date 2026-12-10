@@ -24,7 +24,7 @@ let
   common = {
     inherit src nativeBuildInputs buildInputs;
     pname = "bank";
-    version = "0.1.2";
+    version = "0.1.3";
     strictDeps = true;
     BANK_DISTRIBUTOR = "bank";
     installCargoArtifactsMode = "use-zstd";
