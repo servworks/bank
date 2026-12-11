@@ -2,11 +2,24 @@
 //!
 //! We use SeaORM and target PostgreSQL (production) and SQLite (development).
 
+pub mod artifact;
+pub mod artifact_ref;
+pub mod blob;
+pub mod blob_chunkref;
 pub mod cache;
+pub mod cache_blob;
 pub mod chunk;
 pub mod chunkref;
+pub mod lfs_object;
 pub mod nar;
 pub mod object;
+pub mod oci_manifest;
+pub mod oci_manifest_blob;
+pub mod oci_tag;
+pub mod pin;
+pub mod ssh_key;
+pub mod token;
+pub mod upload_session;
 
 use sea_orm::entity::Value;
 use sea_orm::sea_query::{ArrayType, ColumnType, ValueType, ValueTypeErr, table::StringLen};

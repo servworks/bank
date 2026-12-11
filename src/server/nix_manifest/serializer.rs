@@ -98,6 +98,11 @@ impl ser::Serializer for &mut Serializer {
     }
 
     fn serialize_str(self, v: &str) -> Result<()> {
+        if v.contains('\r') || v.contains('\n') {
+            return Err(Error::Custom(
+                "manifest string values must not contain CR or LF".to_owned(),
+            ));
+        }
         self.output += v;
         Ok(())
     }

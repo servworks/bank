@@ -8,10 +8,13 @@ use clap::Subcommand;
 use crate::server::{config, gc, run_migrations};
 use command::inspect::{self, CacheCmd, ObjectCmd, StatsCmd};
 use command::make_token::{self, MakeToken};
+use command::token::{self, TokenAction, TokenCmd};
 
 #[derive(Debug, Subcommand)]
 pub enum AdminCommand {
-    /// Generate a new token.
+    /// Generate, create, list, or revoke PQ JWS tokens.
+    Token(TokenCmd),
+    /// Generate a new token (legacy alias for `token create`).
     MakeToken(MakeToken),
     /// Create, configure, inspect, or destroy caches.
     Cache(CacheCmd),
@@ -36,9 +39,17 @@ pub enum DbCommand {
 }
 
 pub async fn run(config_path: Option<PathBuf>, command: AdminCommand) -> Result<()> {
+    if let AdminCommand::Token(TokenCmd {
+        action: TokenAction::Keygen { alg, out },
+    }) = command
+    {
+        return token::run_keygen(alg, out);
+    }
+
     let config = config::load_config(config_path.as_deref(), false).await?;
 
     match command {
+        AdminCommand::Token(cmd) => token::run(config, cmd.action).await?,
         AdminCommand::MakeToken(cmd) => make_token::run(config, cmd).await?,
         AdminCommand::Cache(cmd) => inspect::run_cache(config, cmd).await?,
         AdminCommand::Object(cmd) => inspect::run_object(config, cmd).await?,

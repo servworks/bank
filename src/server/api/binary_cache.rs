@@ -136,24 +136,26 @@ async fn get_store_path_info(
         cache_name
     );
 
-    let (object, cache, nar, _) = state
-        .database()
-        .await?
-        .find_object_and_chunks_by_store_path_hash(&cache_name, &store_path_hash, false)
+    let database = state.database().await?;
+    let cache = req_state
+        .auth
+        .auth_cache(database, &cache_name, |cache, permission| {
+            permission.require_pull()?;
+            Ok(cache)
+        })
         .await?;
 
-    let permission = req_state
-        .auth
-        .get_permission_for_cache(&cache_name, cache.is_public);
-    permission.require_pull()?;
-
     req_state.set_public_cache(cache.is_public);
+
+    let (object, cache, nar, _) = database
+        .find_object_and_chunks_by_store_path_hash(&cache_name, &store_path_hash, false)
+        .await?;
 
     let mut narinfo = object.to_nar_info(&nar)?;
 
     if narinfo.signature().is_none() {
         let keypair = cache.keypair()?;
-        narinfo.sign(&keypair);
+        narinfo.sign(&keypair)?;
     }
 
     Ok(narinfo)
@@ -191,17 +193,19 @@ async fn get_nar(
     );
 
     let database = state.database().await?;
-
-    let (object, cache, _nar, chunks) = database
-        .find_object_and_chunks_by_store_path_hash(&cache_name, &store_path_hash, true)
+    let cache = req_state
+        .auth
+        .auth_cache(database, &cache_name, |cache, permission| {
+            permission.require_pull()?;
+            Ok(cache)
+        })
         .await?;
 
-    let permission = req_state
-        .auth
-        .get_permission_for_cache(&cache_name, cache.is_public);
-    permission.require_pull()?;
-
     req_state.set_public_cache(cache.is_public);
+
+    let (object, _cache, _nar, chunks) = database
+        .find_object_and_chunks_by_store_path_hash(&cache_name, &store_path_hash, true)
+        .await?;
 
     // TODO: Fully kill chunk recovery
     if chunks.iter().any(Option::is_none) {

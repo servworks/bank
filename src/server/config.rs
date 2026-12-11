@@ -1,192 +1,237 @@
 //! Server configuration.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::env;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use crate::server::token::SignatureType;
-use anyhow::Result;
+use anyhow::{Result, anyhow, bail};
 use async_compression::Level as CompressionLevel;
+use axum::http::HeaderName;
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64_STANDARD};
+use indexmap::IndexMap;
+use oath::config::{LoadedProxyAuth, ProxyAuthConfig, parse_ip_or_cidr};
 use serde::{Deserialize, de};
 use xdg::BaseDirectories;
 
 use crate::server::access::{
-    HS256Key, RS256KeyPair, RS256PublicKey, decode_token_hs256_secret_base64,
-    decode_token_rs256_pubkey_base64, decode_token_rs256_secret_base64,
+    CachePermission, HS256Key, RS256KeyPair, RS256PublicKey, SignatureType, TokenKeySet,
+    decode_token_hs256_secret_base64, decode_token_rs256_pubkey_base64,
+    decode_token_rs256_secret_base64, pq,
 };
+use crate::server::core::cache::CacheNamePattern;
 use crate::server::narinfo::Compression as NixCompression;
 use crate::server::storage::{LocalStorageConfig, S3StorageConfig};
+use crate::server::token::pq::ServworksBankCachePerm;
 
-/// Application prefix in XDG base directories.
-///
-/// This will be concatenated into `$XDG_CONFIG_HOME/bank`.
 const XDG_PREFIX: &str = "bank";
-
-/// Environment variable storing the Base64-encoded TOML configuration.
-///
-/// This is useful for deploying to certain application platforms like Fly.io
 const ENV_CONFIG_BASE64: &str = "BANK_SERVER_CONFIG_BASE64";
-
-/// Environment variable storing the base64-encoded HMAC secret (used for signing and verifying
-/// received JWTs).
 const ENV_TOKEN_HS256_SECRET_BASE64: &str = "BANK_SERVER_TOKEN_HS256_SECRET_BASE64";
-
-/// Environment variable storing the base64-encoded RSA PEM PKCS1 private key (used for signing and
-/// verifying received JWTs).
 const ENV_TOKEN_RS256_SECRET_BASE64: &str = "BANK_SERVER_TOKEN_RS256_SECRET_BASE64";
-
-/// Environment variable storing the base64-encoded RSA PEM PKCS1 public key (used for verifying
-/// received JWTs only).
 const ENV_TOKEN_RS256_PUBKEY_BASE64: &str = "BANK_SERVER_TOKEN_RS256_PUBKEY_BASE64";
-
-/// Environment variable storing the database connection string.
 const ENV_DATABASE_URL: &str = "BANK_SERVER_DATABASE_URL";
 
 /// Configuration for the Bank Server.
 #[derive(Clone, Deserialize, derive_more::Debug)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
-    /// Socket address to listen on.
     #[serde(default = "default_listen_address")]
     pub listen: SocketAddr,
 
-    /// Allowed `Host` headers.
-    ///
-    /// This _must_ be configured for production use. If unconfigured or the
-    /// list is empty, all `Host` headers are allowed.
     #[serde(rename = "allowed-hosts")]
     #[serde(default = "Vec::new")]
     pub allowed_hosts: Vec<String>,
 
-    /// The canonical API endpoint of this server.
-    ///
-    /// This is the endpoint exposed to clients in `cache-config` responses.
-    ///
-    /// This _must_ be configured for production use. If not configured, the
-    /// API endpoint is synthesized from the client's `Host` header which may
-    /// be insecure.
-    ///
-    /// The API endpoint _must_ end with a slash (e.g., `https://domain.tld/bank/`
-    /// not `https://domain.tld/bank`).
     #[serde(rename = "api-endpoint")]
     pub api_endpoint: Option<String>,
 
-    /// The canonical Nix Binary Cache endpoint of this server.
-    ///
-    /// This is usually the same as `api_endpoint` but can be configured
-    /// to a different value.
-    ///
-    /// If unconfigured, it's assumed to be the same as `api_endpoint`.
     #[serde(rename = "substituter-endpoint")]
     pub substituter_endpoint: Option<String>,
 
-    /// Whether to soft-delete caches.
-    ///
-    /// If this is enabled, caches are soft-deleted instead of actually
-    /// removed from the database. Note that soft-deleted caches cannot
-    /// have their names reused as long as the original database records
-    /// are there.
     #[serde(rename = "soft-delete-caches")]
     #[serde(default = "default_soft_delete_caches")]
     pub soft_delete_caches: bool,
 
-    /// Whether to require fully uploading a NAR if it exists in the global cache.
-    ///
-    /// If set to false, simply knowing the NAR hash is enough for
-    /// an uploader to gain access to an existing NAR in the global
-    /// cache.
     #[serde(rename = "require-proof-of-possession")]
     #[serde(default = "default_require_proof_of_possession")]
     pub require_proof_of_possession: bool,
 
-    /// The maximum size of the upload info JSON, in bytes.
     #[serde(rename = "max-nar-info-size")]
     #[serde(default = "default_max_nar_info_size")]
     pub max_nar_info_size: usize,
 
-    /// Database connection.
     pub database: DatabaseConfig,
 
-    /// Storage.
     pub storage: StorageConfig,
 
-    /// Data chunking.
     pub chunking: ChunkingConfig,
 
-    /// Compression.
     #[serde(default = "Default::default")]
     pub compression: CompressionConfig,
 
-    /// Garbage collection.
     #[serde(rename = "garbage-collection")]
     #[serde(default = "Default::default")]
     pub garbage_collection: GarbageCollectionConfig,
 
-    /// JSON Web Token.
-    #[serde(default = "Default::default")]
-    pub jwt: JWTConfig,
+    #[serde(default)]
+    pub artifacts: ArtifactsConfig,
 
-    /// (Deprecated Stub)
-    ///
-    /// This simply results in an error telling the user to update
-    /// their configuration.
+    /// Unified authentication configuration (`[auth.token]` and `[auth.proxy]`).
+    #[serde(default)]
+    pub auth: AuthConfig,
+
+    /// Legacy JSON Web Token configuration (`[jwt]`).
+    #[serde(default)]
+    pub jwt: Option<JWTConfig>,
+
     #[serde(rename = "token-hs256-secret-base64")]
     #[serde(default = "Default::default")]
     #[serde(deserialize_with = "deserialize_deprecated_token_hs256_secret")]
     #[debug(skip)]
     pub _depreated_token_hs256_secret: Option<String>,
+
+    /// Resolved runtime auth state (populated during config load).
+    #[serde(skip)]
+    pub resolved_auth: ResolvedAuth,
 }
 
-/// JSON Web Token configuration.
+/// Unified `[auth]` block.
+#[derive(Clone, Default, Deserialize, derive_more::Debug)]
+#[serde(deny_unknown_fields)]
+pub struct AuthConfig {
+    #[serde(default)]
+    pub token: Option<AuthTokenConfig>,
+
+    #[serde(default)]
+    pub proxy: Option<AuthProxyConfig>,
+}
+
+/// Unified `[auth.token]` block.
+#[derive(Clone, Default, Deserialize, derive_more::Debug)]
+#[serde(deny_unknown_fields)]
+pub struct AuthTokenConfig {
+    #[serde(rename = "hs512-secret-file", alias = "hs512_secret_file")]
+    pub hs512_secret_file: Option<PathBuf>,
+
+    #[serde(rename = "mldsa65-secret-file", alias = "mldsa65_secret_file")]
+    pub mldsa65_secret_file: Option<PathBuf>,
+
+    #[serde(rename = "mldsa65-pubkey-file", alias = "mldsa65_pubkey_file")]
+    pub mldsa65_pubkey_file: Option<PathBuf>,
+
+    #[serde(rename = "hs256-secret-file", alias = "hs256_secret_file")]
+    pub hs256_secret_file: Option<PathBuf>,
+
+    #[serde(default)]
+    pub issuer: Option<String>,
+
+    #[serde(default)]
+    pub audience: Option<String>,
+
+    #[serde(default)]
+    pub audiences: Option<HashSet<String>>,
+
+    #[serde(
+        rename = "require-registered-jti",
+        alias = "require_registered_jti",
+        default
+    )]
+    pub require_registered_jti: bool,
+}
+
+/// Validates a `trusted-proxies` IP or CIDR entry using `oath::config::parse_ip_or_cidr`,
+/// rejecting invalid IPv4-mapped IPv6 prefixes shorter than `/96`.
+pub fn validate_trusted_proxy_cidr(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if let Some((ip_s, pref_s)) = trimmed.split_once('/')
+        && let Ok(IpAddr::V6(v6)) = ip_s.parse::<IpAddr>()
+        && v6.to_ipv4_mapped().is_some()
+        && let Ok(prefix) = pref_s.parse::<u8>()
+        && prefix < 96
+    {
+        bail!("IPv4-mapped IPv6 CIDR prefix {prefix} must be >= 96 in {raw:?}");
+    }
+    parse_ip_or_cidr(trimmed)?;
+    Ok(trimmed.to_owned())
+}
+
+/// Unified `[auth.proxy]` block.
 #[derive(Clone, Deserialize, derive_more::Debug)]
+#[serde(deny_unknown_fields)]
+pub struct AuthProxyConfig {
+    #[serde(rename = "trusted-proxies", alias = "trusted_proxies", default)]
+    pub trusted_proxies: Vec<String>,
+
+    #[serde(rename = "trusted-unix-socket", alias = "trusted_unix_socket", default)]
+    pub trusted_unix_socket: bool,
+
+    #[serde(rename = "proxy-secret-file", alias = "proxy_secret_file", default)]
+    pub proxy_secret_file: Option<PathBuf>,
+
+    #[serde(default = "default_proxy_header")]
+    pub header: String,
+
+    #[serde(
+        rename = "groups-header",
+        alias = "groups_header",
+        default = "default_proxy_groups_header"
+    )]
+    pub groups_header: String,
+
+    #[serde(rename = "admin-group", alias = "admin_group", default)]
+    pub admin_group: Option<String>,
+
+    #[serde(rename = "cache-groups", alias = "cache_groups", default)]
+    pub cache_groups: HashMap<String, IndexMap<CacheNamePattern, ServworksBankCachePerm>>,
+}
+
+/// Resolved runtime authentication material (keys, issuer/audience, proxy trust anchors).
+#[derive(Clone, Default, derive_more::Debug)]
+pub struct ResolvedAuth {
+    pub keys: TokenKeySet,
+    pub issuer: Option<String>,
+    pub audiences: Option<HashSet<String>>,
+    pub require_registered_jti: bool,
+    pub proxy: Option<ResolvedProxyAuth>,
+}
+
+/// Resolved reverse-proxy authentication configuration.
+#[derive(Clone, derive_more::Debug)]
+pub struct ResolvedProxyAuth {
+    #[debug(skip)]
+    pub oath: LoadedProxyAuth,
+    pub cache_groups: HashMap<String, IndexMap<CacheNamePattern, CachePermission>>,
+}
+
+/// Legacy JSON Web Token configuration.
+#[derive(Clone, Default, Deserialize, derive_more::Debug)]
 pub struct JWTConfig {
-    /// The `iss` claim of the JWT.
-    ///
-    /// If specified, received JWTs must have this claim, and its value must match this
-    /// configuration.
     #[serde(rename = "token-bound-issuer")]
-    #[serde(default = "Default::default")]
+    #[serde(default)]
     pub token_bound_issuer: Option<String>,
 
-    /// The `aud` claim of the JWT.
-    ///
-    /// If specified, received JWTs must have this claim, and must contain one of the configured
-    /// values.
     #[serde(rename = "token-bound-audiences")]
-    #[serde(default = "Default::default")]
+    #[serde(default)]
     pub token_bound_audiences: Option<HashSet<String>>,
 
-    /// JSON Web Token signing.
     #[serde(rename = "signing")]
-    #[serde(default = "load_jwt_signing_config_from_env")]
+    #[serde(default)]
     #[debug(skip)]
-    pub signing_config: JWTSigningConfig,
+    pub signing_config: Option<JWTSigningConfig>,
 }
 
-/// JSON Web Token signing configuration.
+/// Legacy JSON Web Token signing configuration.
 #[derive(Clone, Deserialize)]
 pub enum JWTSigningConfig {
-    /// JSON Web Token RSA pubkey.
-    ///
-    /// Set this to the base64-encoded RSA PEM PKCS1 public key to use for verifying JWTs only.
     #[serde(rename = "token-rs256-pubkey-base64")]
     #[serde(deserialize_with = "deserialize_token_rs256_pubkey_base64")]
     RS256VerifyOnly(RS256PublicKey),
 
-    /// JSON Web Token RSA secret.
-    ///
-    /// Set this to the base64-encoded RSA PEM PKCS1 private key to use for signing and verifying
-    /// JWTs.
     #[serde(rename = "token-rs256-secret-base64")]
     #[serde(deserialize_with = "deserialize_token_rs256_secret_base64")]
     RS256SignAndVerify(Box<RS256KeyPair>),
 
-    /// JSON Web Token HMAC secret.
-    ///
-    /// Set this to the base64-encoded HMAC secret to use for signing and verifying JWTs.
     #[serde(rename = "token-hs256-secret-base64")]
     #[serde(deserialize_with = "deserialize_token_hs256_secret_base64")]
     HS256SignAndVerify(HS256Key),
@@ -203,68 +248,55 @@ impl From<JWTSigningConfig> for SignatureType {
 }
 
 /// Database connection configuration.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct DatabaseConfig {
-    /// Connection URL.
-    #[serde(default = "load_database_url_from_env")]
     pub url: String,
-
-    /// Whether to enable sending of periodic heartbeat queries.
-    ///
-    /// If enabled, a heartbeat query will be sent every minute.
-    #[serde(default = "default_db_heartbeat")]
     pub heartbeat: bool,
+}
+
+impl<'de> Deserialize<'de> for DatabaseConfig {
+    fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct RawDatabaseConfig {
+            url: Option<String>,
+            #[serde(default = "default_db_heartbeat")]
+            heartbeat: bool,
+        }
+        let raw = RawDatabaseConfig::deserialize(deserializer)?;
+        let url = match raw.url {
+            Some(u) if !u.is_empty() => u,
+            _ => load_database_url_from_env().map_err(de::Error::custom)?,
+        };
+        Ok(Self {
+            url,
+            heartbeat: raw.heartbeat,
+        })
+    }
 }
 
 /// File storage configuration.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "type")]
 pub enum StorageConfig {
-    /// Local file storage.
     #[serde(rename = "local")]
     Local(LocalStorageConfig),
 
-    /// S3 storage.
     #[serde(rename = "s3")]
     S3(S3StorageConfig),
 }
 
-/// Data chunking.
-///
-/// This must be set, but a default set of values is provided
-/// through the OOBE sequence. The reason is that this allows
-/// us to provide a new set of recommended "defaults" for newer
-/// deployments without affecting existing ones.
-///
-/// Warning: If you change any of the values here, it will be
-/// difficult to reuse existing chunks for newly-uploaded NARs
-/// since the cutpoints will be different. As a result, the
-/// deduplication ratio will suffer for a while after the change.
-///
-/// `bank admin test-chunking` provides a way to test chunking
-/// on a set of files so you can fine-tune the values.
+/// Data chunking configuration.
 #[derive(Debug, Clone, Deserialize)]
 pub struct ChunkingConfig {
-    /// The minimum NAR size to trigger chunking.
-    ///
-    /// If 0, chunking is disabled entirely for newly-uploaded
-    /// NARs.
-    ///
-    /// If 1, all newly-uploaded NARs are chunked.
-    ///
-    /// By default, the threshold is 128KB.
     #[serde(rename = "nar-size-threshold")]
     pub nar_size_threshold: usize,
 
-    /// The preferred minimum size of a chunk, in bytes.
     #[serde(rename = "min-size")]
     pub min_size: usize,
 
-    /// The preferred average size of a chunk, in bytes.
     #[serde(rename = "avg-size")]
     pub avg_size: usize,
 
-    /// The preferred maximum size of a chunk, in bytes.
     #[serde(rename = "max-size")]
     pub max_size: usize,
 }
@@ -272,31 +304,22 @@ pub struct ChunkingConfig {
 /// Compression configuration.
 #[derive(Debug, Clone, Deserialize)]
 pub struct CompressionConfig {
-    /// Compression type.
     pub r#type: CompressionType,
-
-    /// Compression level.
-    ///
-    /// If unspecified, Bank will choose a default one.
     pub level: Option<i32>,
 }
 
 /// Compression type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 pub enum CompressionType {
-    /// No compression.
     #[serde(rename = "none")]
     None,
 
-    /// Brotli.
     #[serde(rename = "brotli")]
     Brotli,
 
-    /// ZSTD.
     #[serde(rename = "zstd")]
     Zstd,
 
-    /// XZ.
     #[serde(rename = "xz")]
     Xz,
 }
@@ -304,79 +327,303 @@ pub enum CompressionType {
 /// Garbage collection config.
 #[derive(Debug, Clone, Deserialize)]
 pub struct GarbageCollectionConfig {
-    /// The frequency to run garbage collection at.
-    ///
-    /// If zero, automatic garbage collection is disabled, but
-    /// it can still be run manually with `bank serve --mode garbage-collector-once`.
     #[serde(with = "humantime_serde", default = "default_gc_interval")]
     pub interval: Duration,
 
-    /// The default retention period of unaccessed objects.
-    ///
-    /// Objects are subject to garbage collection if both the
-    /// `created_at` and `last_accessed_at` timestamps are older
-    /// than the retention period.
-    ///
-    /// Zero (default) means time-based garbage-collection is
-    /// disabled by default. You can enable it on a per-cache basis.
     #[serde(rename = "default-retention-period")]
     #[serde(with = "humantime_serde", default = "default_default_retention_period")]
     pub default_retention_period: Duration,
 }
 
-fn load_jwt_signing_config_from_env() -> JWTSigningConfig {
-    if let Some(config) = load_token_rs256_pubkey_from_env() {
-        config
-    } else if let Some(config) = load_token_rs256_secret_from_env() {
-        config
-    } else if let Some(config) = load_token_hs256_secret_from_env() {
-        config
-    } else {
-        panic!(
-            "\n\
-            You must configure JWT signing and verification inside your TOML \
-            configuration by setting one of the following options in the \
-            [jwt.signing] block:\n\
-            \n\
-            * token-rs256-pubkey-base64\n\
-            * token-rs256-secret-base64\n\
-            * token-hs256-secret-base64\n\
-            \n\
-            or by setting one of the following environment variables:\n\
-            \n\
-            * {ENV_TOKEN_RS256_PUBKEY_BASE64}\n\
-            * {ENV_TOKEN_RS256_SECRET_BASE64}\n\
-            * {ENV_TOKEN_HS256_SECRET_BASE64}\n\
-            \n\
-            Options will be tried in that same order (configuration options \
-            first, then environment options if none of the configuration options \
-            were set, starting with the respective RSA pubkey option, the RSA \
-            secret option, and finally the HMAC secret option). \
-            The first option that is found will be used.\n\
-            \n\
-            If an RS256 pubkey (asymmetric RSA PEM PKCS1 public key) is \
-            provided, it will only be possible to verify received JWTs, and not \
-            sign new JWTs.\n\
-            \n\
-            If an RS256 secret (asymmetric RSA PEM PKCS1 private key) is \
-            provided, it will be used for both signing new JWTs and verifying \
-            received JWTs.\n\
-            \n\
-            If an HS256 secret (symmetric HMAC secret) is provided, it will be \
-            used for both signing new JWTs and verifying received JWTs.\n\
-            "
-        )
+/// Artifact, Git LFS, pin, and OCI registry configuration.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArtifactsConfig {
+    #[serde(rename = "max-blob-size", default = "default_max_blob_size")]
+    pub max_blob_size: u64,
+
+    #[serde(
+        rename = "upload-session-ttl",
+        with = "humantime_serde",
+        default = "default_upload_session_ttl"
+    )]
+    pub upload_session_ttl: Duration,
+
+    #[serde(rename = "default-compression", default)]
+    pub default_compression: ArtifactCompression,
+
+    #[serde(rename = "default-pin-cache", default)]
+    pub default_pin_cache: Option<String>,
+
+    #[serde(rename = "enable-lfs", default = "default_true")]
+    pub enable_lfs: bool,
+
+    #[serde(rename = "enable-oci", default = "default_true")]
+    pub enable_oci: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ArtifactCompression {
+    #[default]
+    Auto,
+    None,
+    Zstd,
+}
+
+impl Default for ArtifactsConfig {
+    fn default() -> Self {
+        Self {
+            max_blob_size: default_max_blob_size(),
+            upload_session_ttl: default_upload_session_ttl(),
+            default_compression: ArtifactCompression::Auto,
+            default_pin_cache: None,
+            enable_lfs: true,
+            enable_oci: true,
+        }
     }
+}
+
+fn default_max_blob_size() -> u64 {
+    10 * 1024 * 1024 * 1024
+}
+
+fn default_upload_session_ttl() -> Duration {
+    Duration::from_secs(24 * 3600)
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Config {
+    /// Resolves `[auth.token]`, `[auth.proxy]`, legacy `[jwt]`, and env fallbacks.
+    pub fn resolve_auth(&mut self) -> Result<()> {
+        let mut hs512 = None;
+        let mut mldsa65_sk = None;
+        let mut mldsa65_pk = None;
+        let mut hs256 = None;
+        let mut hs256_signer = None;
+        let mut rs256_signer = None;
+        let mut rs256_verifier = None;
+        let mut issuer: Option<String> = None;
+        let mut audiences: HashSet<String> = HashSet::new();
+        let mut require_registered_jti = false;
+
+        if let Some(token_cfg) = &self.auth.token {
+            if let Some(path) = &token_cfg.hs512_secret_file {
+                hs512 = Some(pq::load_hmac_key_file(path, 64)?);
+            }
+            if let Some(path) = &token_cfg.mldsa65_secret_file {
+                mldsa65_sk = Some(pq::load_mldsa65_secret_file(path)?);
+            }
+            if let Some(path) = &token_cfg.mldsa65_pubkey_file {
+                mldsa65_pk = Some(pq::load_mldsa65_pubkey_file(path)?);
+            }
+            if let Some(path) = &token_cfg.hs256_secret_file {
+                let raw = pq::load_hmac_key_file(path, 32)?;
+                hs256_signer = Some(HS256Key::from_bytes(&raw));
+                hs256 = Some(raw);
+            }
+            if let Some(iss) = &token_cfg.issuer {
+                issuer = Some(iss.clone());
+            }
+            if let Some(aud) = &token_cfg.audience {
+                audiences.insert(aud.clone());
+            }
+            if let Some(auds) = &token_cfg.audiences {
+                audiences.extend(auds.iter().cloned());
+            }
+            require_registered_jti = token_cfg.require_registered_jti;
+        }
+
+        if let Some(jwt_cfg) = &self.jwt {
+            if issuer.is_none() {
+                issuer = jwt_cfg.token_bound_issuer.clone();
+            }
+            if let Some(auds) = &jwt_cfg.token_bound_audiences {
+                audiences.extend(auds.iter().cloned());
+            }
+            if let Some(signing) = &jwt_cfg.signing_config {
+                apply_legacy_signing(
+                    &mut hs256,
+                    &mut hs256_signer,
+                    &mut rs256_signer,
+                    &mut rs256_verifier,
+                    signing.clone(),
+                );
+            }
+        }
+
+        if let Some(env_signing) = load_legacy_signing_from_env()? {
+            apply_legacy_signing(
+                &mut hs256,
+                &mut hs256_signer,
+                &mut rs256_signer,
+                &mut rs256_verifier,
+                env_signing,
+            );
+        }
+
+        let oath_verifier =
+            pq::TokenVerifier::from_materials(hs512, mldsa65_sk, mldsa65_pk, hs256, None, None)?;
+        let keys = TokenKeySet {
+            oath: oath_verifier,
+            hs256_signer,
+            rs256_signer,
+            rs256_verifier,
+        };
+
+        let proxy = if let Some(proxy_cfg) = &self.auth.proxy {
+            if proxy_cfg.trusted_unix_socket {
+                bail!(
+                    "[auth.proxy] trusted-unix-socket is not supported because the server \
+                     listens on TCP sockets only"
+                );
+            }
+            if proxy_cfg.header.trim().is_empty()
+                || HeaderName::from_bytes(proxy_cfg.header.as_bytes()).is_err()
+            {
+                bail!("[auth.proxy] invalid header name {:?}", proxy_cfg.header);
+            }
+            if proxy_cfg.groups_header.trim().is_empty()
+                || HeaderName::from_bytes(proxy_cfg.groups_header.as_bytes()).is_err()
+            {
+                bail!(
+                    "[auth.proxy] invalid groups-header name {:?}",
+                    proxy_cfg.groups_header
+                );
+            }
+
+            let mut trusted_proxies = Vec::with_capacity(proxy_cfg.trusted_proxies.len());
+            for entry in &proxy_cfg.trusted_proxies {
+                trusted_proxies.push(validate_trusted_proxy_cidr(entry)?);
+            }
+
+            let oath_proxy_cfg = ProxyAuthConfig {
+                trusted_proxies,
+                trusted_unix_socket: false,
+                proxy_secret_file: proxy_cfg.proxy_secret_file.clone(),
+                header: proxy_cfg.header.clone(),
+                groups_header: proxy_cfg.groups_header.clone(),
+                admin_group: proxy_cfg.admin_group.clone().unwrap_or_default(),
+            };
+            let loaded_proxy = oath_proxy_cfg.load()?;
+
+            let cache_groups = proxy_cfg
+                .cache_groups
+                .iter()
+                .map(|(group, map)| {
+                    let converted = map
+                        .iter()
+                        .map(|(pat, perm)| (pat.clone(), CachePermission::from(perm)))
+                        .collect();
+                    (group.clone(), converted)
+                })
+                .collect();
+
+            Some(ResolvedProxyAuth {
+                oath: loaded_proxy,
+                cache_groups,
+            })
+        } else {
+            None
+        };
+
+        if !keys.has_any_verifier() && proxy.is_none() {
+            bail!(
+                "No authentication keys configured. Set [auth.token] \
+                 (hs512-secret-file / mldsa65-secret-file / mldsa65-pubkey-file), \
+                 [jwt.signing], or one of {ENV_TOKEN_RS256_PUBKEY_BASE64}, \
+                 {ENV_TOKEN_RS256_SECRET_BASE64}, {ENV_TOKEN_HS256_SECRET_BASE64}."
+            );
+        }
+
+        if self.chunking.nar_size_threshold > 0 {
+            let c = &self.chunking;
+            if c.min_size < 64
+                || c.min_size > c.avg_size
+                || c.avg_size > c.max_size
+                || u32::try_from(c.max_size).is_err()
+            {
+                bail!(
+                    "[chunking] invalid sizes: require 64 <= min-size ({}) <= avg-size ({}) <= max-size ({})",
+                    c.min_size,
+                    c.avg_size,
+                    c.max_size
+                );
+            }
+        }
+
+        self.resolved_auth = ResolvedAuth {
+            keys,
+            issuer,
+            audiences: if audiences.is_empty() {
+                None
+            } else {
+                Some(audiences)
+            },
+            require_registered_jti,
+            proxy,
+        };
+
+        Ok(())
+    }
+}
+
+fn apply_legacy_signing(
+    hs256: &mut Option<Vec<u8>>,
+    hs256_signer: &mut Option<HS256Key>,
+    rs256_signer: &mut Option<Box<RS256KeyPair>>,
+    rs256_verifier: &mut Option<RS256PublicKey>,
+    signing: JWTSigningConfig,
+) {
+    match signing {
+        JWTSigningConfig::RS256VerifyOnly(pk) => {
+            if rs256_verifier.is_none() {
+                *rs256_verifier = Some(pk);
+            }
+        }
+        JWTSigningConfig::RS256SignAndVerify(kp) => {
+            if rs256_signer.is_none() {
+                *rs256_signer = Some(kp);
+            }
+        }
+        JWTSigningConfig::HS256SignAndVerify(key) => {
+            if hs256.is_none() {
+                *hs256 = Some(key.to_bytes());
+            }
+            if hs256_signer.is_none() {
+                *hs256_signer = Some(key);
+            }
+        }
+    }
+}
+
+fn load_legacy_signing_from_env() -> Result<Option<JWTSigningConfig>> {
+    if let Some(s) = read_non_empty_var(ENV_TOKEN_RS256_PUBKEY_BASE64)? {
+        let pubkey = decode_token_rs256_pubkey_base64(&s)
+            .map_err(|e| anyhow!("{ENV_TOKEN_RS256_PUBKEY_BASE64} cannot be decoded: {e}"))?;
+        return Ok(Some(JWTSigningConfig::RS256VerifyOnly(pubkey)));
+    }
+    if let Some(s) = read_non_empty_var(ENV_TOKEN_RS256_SECRET_BASE64)? {
+        let secret = decode_token_rs256_secret_base64(&s)
+            .map_err(|e| anyhow!("{ENV_TOKEN_RS256_SECRET_BASE64} cannot be decoded: {e}"))?;
+        return Ok(Some(JWTSigningConfig::RS256SignAndVerify(Box::new(secret))));
+    }
+    if let Some(s) = read_non_empty_var(ENV_TOKEN_HS256_SECRET_BASE64)? {
+        let secret = decode_token_hs256_secret_base64(&s)
+            .map_err(|e| anyhow!("{ENV_TOKEN_HS256_SECRET_BASE64} cannot be decoded: {e}"))?;
+        return Ok(Some(JWTSigningConfig::HS256SignAndVerify(secret)));
+    }
+    Ok(None)
 }
 
 fn read_non_empty_var(key: &str) -> Result<Option<String>> {
     let value = match env::var(key) {
-        Err(env::VarError::NotPresent) => {
-            return Ok(None);
-        }
+        Err(env::VarError::NotPresent) => return Ok(None),
         r => r?,
     };
-
     if value.is_empty() {
         Ok(None)
     } else {
@@ -384,50 +631,12 @@ fn read_non_empty_var(key: &str) -> Result<Option<String>> {
     }
 }
 
-fn load_token_hs256_secret_from_env() -> Option<JWTSigningConfig> {
-    let s = read_non_empty_var(ENV_TOKEN_HS256_SECRET_BASE64)
-        .expect("HS256 environment cannot be read")?;
-
-    let secret = decode_token_hs256_secret_base64(&s).expect("HS256 secret cannot be decoded");
-
-    Some(JWTSigningConfig::HS256SignAndVerify(secret))
-}
-
-fn load_token_rs256_secret_from_env() -> Option<JWTSigningConfig> {
-    let s = read_non_empty_var(ENV_TOKEN_RS256_SECRET_BASE64)
-        .expect("RS256 environment cannot be read")?;
-
-    let secret = decode_token_rs256_secret_base64(&s).expect("RS256 cannot be decoded");
-
-    Some(JWTSigningConfig::RS256SignAndVerify(Box::new(secret)))
-}
-
-fn load_token_rs256_pubkey_from_env() -> Option<JWTSigningConfig> {
-    let s = read_non_empty_var(ENV_TOKEN_RS256_PUBKEY_BASE64)
-        .expect("RS256 pubkey environment cannot be read")?;
-
-    let pubkey = decode_token_rs256_pubkey_base64(&s).expect("RS256 pubkey cannot be decoded");
-
-    Some(JWTSigningConfig::RS256VerifyOnly(pubkey))
-}
-
-fn load_database_url_from_env() -> String {
-    env::var(ENV_DATABASE_URL).unwrap_or_else(|_| {
-        panic!(
-            "Database URL must be specified in either database.url \
-        or the {ENV_DATABASE_URL} environment."
+fn load_database_url_from_env() -> Result<String> {
+    env::var(ENV_DATABASE_URL).map_err(|_| {
+        anyhow!(
+            "Database URL must be specified in either database.url or the {ENV_DATABASE_URL} environment."
         )
     })
-}
-
-impl Default for JWTConfig {
-    fn default() -> Self {
-        Self {
-            token_bound_issuer: None,
-            token_bound_audiences: None,
-            signing_config: load_jwt_signing_config_from_env(),
-        }
-    }
 }
 
 impl CompressionConfig {
@@ -483,18 +692,7 @@ where
     use de::Error;
 
     Err(Error::custom(
-        "\n\
-            The token-hs256-secret-base64 field has been moved to [jwt.signing].\n\
-            \n\
-            To continue using HS256 signing, move your current config:\n\
-            \n\
-            token-hs256-secret-base64 = \"your token\"\n\
-            \n\
-            To the bottom of the file like so:\n\
-            \n\
-            [jwt.signing]\n\
-            token-hs256-secret-base64 = \"your token\"\n\
-            ",
+        "token-hs256-secret-base64 has moved to [auth.token] or [jwt.signing]",
     ))
 }
 
@@ -505,9 +703,7 @@ where
     use de::Error;
 
     let s = String::deserialize(deserializer)?;
-    let key = decode_token_hs256_secret_base64(&s).map_err(Error::custom)?;
-
-    Ok(key)
+    decode_token_hs256_secret_base64(&s).map_err(Error::custom)
 }
 
 fn deserialize_token_rs256_secret_base64<'de, D>(
@@ -520,7 +716,6 @@ where
 
     let s = String::deserialize(deserializer)?;
     let key = decode_token_rs256_secret_base64(&s).map_err(Error::custom)?;
-
     Ok(Box::new(key))
 }
 
@@ -533,13 +728,19 @@ where
     use de::Error;
 
     let s = String::deserialize(deserializer)?;
-    let key = decode_token_rs256_pubkey_base64(&s).map_err(Error::custom)?;
-
-    Ok(key)
+    decode_token_rs256_pubkey_base64(&s).map_err(Error::custom)
 }
 
 fn default_listen_address() -> SocketAddr {
     "[::]:8080".parse().unwrap()
+}
+
+fn default_proxy_header() -> String {
+    "X-Forwarded-Preferred-Username".to_string()
+}
+
+fn default_proxy_groups_header() -> String {
+    "X-Forwarded-Groups".to_string()
 }
 
 fn default_db_heartbeat() -> bool {
@@ -563,19 +764,20 @@ fn default_default_retention_period() -> Duration {
 }
 
 fn default_max_nar_info_size() -> usize {
-    1024 * 1024 // 1 MiB
+    1024 * 1024
+}
+
+pub fn load_config_from_str(s: &str) -> Result<Config> {
+    let mut cfg: Config = toml::from_str(s)?;
+    cfg.resolve_auth()?;
+    Ok(cfg)
 }
 
 fn load_config_from_path(path: &Path) -> Result<Config> {
     tracing::info!("Using configurations: {:?}", path);
 
     let config = std::fs::read_to_string(path)?;
-    Ok(toml::from_str(&config)?)
-}
-
-fn load_config_from_str(s: &str) -> Result<Config> {
-    tracing::info!("Using configurations from environment variable");
-    Ok(toml::from_str(s)?)
+    load_config_from_str(&config)
 }
 
 /// Loads the configuration in the standard order.
@@ -586,11 +788,9 @@ pub async fn load_config(config_path: Option<&Path>, allow_oobe: bool) -> Result
         let decoded = String::from_utf8(BASE64_STANDARD.decode(config_env.as_bytes())?)?;
         load_config_from_str(&decoded)
     } else {
-        // Config from XDG
         let config_path = get_xdg_config_path()?;
 
         if allow_oobe {
-            // Special OOBE sequence
             crate::server::oobe::run_oobe().await?;
         }
 
@@ -610,4 +810,205 @@ pub fn get_xdg_data_path() -> anyhow::Result<PathBuf> {
     let data_path = xdg_dirs.create_data_directory("")?;
 
     Ok(data_path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BASE_CONFIG: &str = r#"
+[database]
+url = "sqlite::memory:"
+
+[storage]
+type = "local"
+path = "/tmp/bank-test-storage"
+
+[chunking]
+nar-size-threshold = 65536
+min-size = 16384
+avg-size = 65536
+max-size = 262144
+"#;
+
+    #[test]
+    fn rejects_proxy_without_trust_anchor() {
+        let toml =
+            format!("{BASE_CONFIG}\n[auth.proxy]\nheader = \"X-Forwarded-Preferred-Username\"\n");
+        let err = load_config_from_str(&toml).unwrap_err();
+        assert!(err.to_string().contains("trust anchor"));
+    }
+
+    #[test]
+    fn loads_auth_token_and_proxy_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let hs_path = dir.path().join("hs512");
+        let ml_sk_path = dir.path().join("mldsa65");
+        let ml_pk_path = dir.path().join("mldsa65.pub");
+        let proxy_secret_path = dir.path().join("proxy-secret");
+
+        std::fs::write(&hs_path, pq::keygen_hs512()).unwrap();
+        let (seed, pk) = pq::keygen_mldsa65();
+        std::fs::write(&ml_sk_path, seed).unwrap();
+        std::fs::write(&ml_pk_path, pk).unwrap();
+        std::fs::write(&proxy_secret_path, "top-secret-proxy-value\n").unwrap();
+
+        let toml = format!(
+            r#"{BASE_CONFIG}
+[auth.token]
+hs512-secret-file = "{}"
+mldsa65-secret-file = "{}"
+mldsa65-pubkey-file = "{}"
+issuer = "https://auth.servworks.dev/"
+audience = "bank"
+require-registered-jti = false
+
+[auth.proxy]
+trusted-proxies = ["127.0.0.1", "::1"]
+proxy-secret-file = "{}"
+admin-group = "servworks_admins"
+"#,
+            hs_path.display(),
+            ml_sk_path.display(),
+            ml_pk_path.display(),
+            proxy_secret_path.display()
+        );
+
+        let cfg = load_config_from_str(&toml).unwrap();
+        assert!(cfg.resolved_auth.keys.has_hs512());
+        assert!(cfg.resolved_auth.keys.has_mldsa65_signer());
+        assert!(cfg.resolved_auth.keys.has_mldsa65_verifier());
+        assert_eq!(
+            cfg.resolved_auth.issuer.as_deref(),
+            Some("https://auth.servworks.dev/")
+        );
+        assert!(
+            cfg.resolved_auth
+                .audiences
+                .as_ref()
+                .unwrap()
+                .contains("bank")
+        );
+        let proxy = cfg.resolved_auth.proxy.as_ref().unwrap();
+        assert_eq!(
+            proxy.oath.proxy_secret.as_deref().map(String::as_str),
+            Some("top-secret-proxy-value")
+        );
+        assert_eq!(proxy.oath.admin_group, "servworks_admins");
+    }
+
+    #[test]
+    fn ip_cidr_ipv4_mapped_ipv6_normalizes_without_underflow() {
+        let single = parse_ip_or_cidr("::ffff:127.0.0.1").unwrap();
+        assert!(single.contains(&"127.0.0.1".parse::<IpAddr>().unwrap().to_canonical()));
+        assert!(single.contains(&"::ffff:127.0.0.1".parse::<IpAddr>().unwrap().to_canonical()));
+        assert!(!single.contains(&"8.8.8.8".parse::<IpAddr>().unwrap().to_canonical()));
+        assert!(!single.contains(&"127.0.0.2".parse::<IpAddr>().unwrap().to_canonical()));
+
+        let subnet = parse_ip_or_cidr("::ffff:10.0.0.0/104").unwrap();
+        assert!(subnet.contains(&"10.1.2.3".parse::<IpAddr>().unwrap().to_canonical()));
+        assert!(
+            subnet.contains(
+                &"::ffff:10.255.0.1"
+                    .parse::<IpAddr>()
+                    .unwrap()
+                    .to_canonical()
+            )
+        );
+        assert!(!subnet.contains(&"11.0.0.1".parse::<IpAddr>().unwrap().to_canonical()));
+
+        assert!(validate_trusted_proxy_cidr("::ffff:127.0.0.1/64").is_err());
+        assert!(validate_trusted_proxy_cidr("127.0.0.1/128").is_err());
+    }
+
+    #[test]
+    fn rejects_trusted_unix_socket() {
+        let toml = format!("{BASE_CONFIG}\n[auth.proxy]\ntrusted-unix-socket = true\n");
+        let err = load_config_from_str(&toml).unwrap_err();
+        assert!(err.to_string().contains("trusted-unix-socket"));
+    }
+
+    #[test]
+    fn rejects_invalid_chunking_bounds_and_proxy_headers_and_missing_db_url() {
+        let dir = tempfile::tempdir().unwrap();
+        let hs_path = dir.path().join("hs512");
+        std::fs::write(&hs_path, pq::keygen_hs512()).unwrap();
+
+        let bad_chunking = format!(
+            r#"
+[database]
+url = "sqlite::memory:"
+[storage]
+type = "local"
+path = "/tmp/bank-test-storage"
+[chunking]
+nar-size-threshold = 65536
+min-size = 32
+avg-size = 65536
+max-size = 262144
+[auth.token]
+hs512-secret-file = "{}"
+"#,
+            hs_path.display()
+        );
+        assert!(load_config_from_str(&bad_chunking).is_err());
+
+        let inverted_chunking = format!(
+            r#"
+[database]
+url = "sqlite::memory:"
+[storage]
+type = "local"
+path = "/tmp/bank-test-storage"
+[chunking]
+nar-size-threshold = 65536
+min-size = 65536
+avg-size = 16384
+max-size = 262144
+[auth.token]
+hs512-secret-file = "{}"
+"#,
+            hs_path.display()
+        );
+        assert!(load_config_from_str(&inverted_chunking).is_err());
+
+        let bad_proxy_hdr = format!(
+            r#"{BASE_CONFIG}
+[auth.proxy]
+trusted-proxies = ["127.0.0.1"]
+header = "Bad Header Name"
+"#
+        );
+        assert!(load_config_from_str(&bad_proxy_hdr).is_err());
+
+        let bad_groups_hdr = format!(
+            r#"{BASE_CONFIG}
+[auth.proxy]
+trusted-proxies = ["127.0.0.1"]
+groups-header = "Bad\r\nHeader"
+"#
+        );
+        assert!(load_config_from_str(&bad_groups_hdr).is_err());
+
+        if env::var_os(ENV_DATABASE_URL).is_none() {
+            let no_db_url = format!(
+                r#"
+[database]
+heartbeat = false
+[storage]
+type = "local"
+path = "/tmp/bank-test-storage"
+[chunking]
+nar-size-threshold = 65536
+min-size = 16384
+avg-size = 65536
+max-size = 262144
+[auth.token]
+hs512-secret-file = "{}"
+"#,
+                hs_path.display()
+            );
+            assert!(load_config_from_str(&no_db_url).is_err());
+        }
+    }
 }

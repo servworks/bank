@@ -18,7 +18,9 @@ use crate::server::core::hash::Hash;
 use crate::server::core::nix_store::StorePathHash;
 use crate::server::error::{ErrorKind, ServerError, ServerResult};
 use crate::server::narinfo::Compression;
+use entity::blob::{self, BlobModel, BlobState, Entity as Blob};
 use entity::cache::{self, CacheModel, Entity as Cache};
+use entity::cache_blob::{self, Entity as CacheBlob};
 use entity::chunk::{self, ChunkModel, ChunkState, Entity as Chunk};
 use entity::chunkref;
 use entity::nar::{self, Entity as Nar, NarModel, NarState};
@@ -62,6 +64,21 @@ pub trait BankDatabase: Send + Sync {
         compression: Compression,
     ) -> impl Future<Output = ServerResult<Option<ChunkGuard>>> + Send;
 
+    /// Retrieves and locks a valid generic blob matching SHA-256 and optional compression.
+    fn find_and_lock_blob(
+        &self,
+        sha256: &str,
+        compression: Option<&str>,
+    ) -> impl Future<Output = ServerResult<Option<BlobGuard>>> + Send;
+
+    /// Retrieves and locks a valid generic blob authorized in `cache_id`.
+    fn find_and_lock_cache_blob(
+        &self,
+        cache_id: i64,
+        sha256: &str,
+        compression: Option<&str>,
+    ) -> impl Future<Output = ServerResult<Option<BlobGuard>>> + Send;
+
     /// Bumps the last accessed timestamp of an object.
     fn bump_object_last_accessed(
         &self,
@@ -77,6 +94,11 @@ pub struct NarGuard {
 pub struct ChunkGuard {
     database: DatabaseConnection,
     chunk: ChunkModel,
+}
+
+pub struct BlobGuard {
+    database: DatabaseConnection,
+    blob: BlobModel,
 }
 
 fn prefix_column<E: EntityTrait, S: QuerySelect>(mut select: S, prefix: &str) -> S {
@@ -311,6 +333,93 @@ impl BankDatabase for DatabaseConnection {
         Ok(guard)
     }
 
+    async fn find_and_lock_blob(
+        &self,
+        sha256: &str,
+        compression: Option<&str>,
+    ) -> ServerResult<Option<BlobGuard>> {
+        let one = Value::Unsigned(Some(1));
+        let mut matched_ids = Query::select();
+        matched_ids
+            .from(Blob)
+            .and_where(blob::Column::Sha256.eq(sha256))
+            .and_where(blob::Column::State.eq(BlobState::Valid))
+            .expr(Expr::col(blob::Column::Id))
+            .lock_with_behavior(LockType::Update, LockBehavior::SkipLocked)
+            .limit(1);
+        if let Some(comp) = compression {
+            matched_ids.and_where(blob::Column::Compression.eq(comp));
+        }
+        let incr_holders = Query::update()
+            .table(Blob)
+            .values([(
+                blob::Column::HoldersCount,
+                Expr::col(blob::Column::HoldersCount).add(one),
+            )])
+            .and_where(blob::Column::Id.in_subquery(matched_ids))
+            .returning_all()
+            .to_owned();
+        let stmt = self.get_database_backend().build(&incr_holders);
+
+        let guard = blob::Model::find_by_statement(stmt)
+            .one(self)
+            .await
+            .map_err(ServerError::database_error)?
+            .map(|blob| BlobGuard {
+                database: self.clone(),
+                blob,
+            });
+
+        Ok(guard)
+    }
+
+    async fn find_and_lock_cache_blob(
+        &self,
+        cache_id: i64,
+        sha256: &str,
+        compression: Option<&str>,
+    ) -> ServerResult<Option<BlobGuard>> {
+        let one = Value::Unsigned(Some(1));
+        let in_cache = Query::select()
+            .from(CacheBlob)
+            .expr(Expr::col(cache_blob::Column::BlobId))
+            .and_where(cache_blob::Column::CacheId.eq(cache_id))
+            .to_owned();
+        let mut matched_ids = Query::select();
+        matched_ids
+            .from(Blob)
+            .and_where(blob::Column::Sha256.eq(sha256))
+            .and_where(blob::Column::State.eq(BlobState::Valid))
+            .and_where(blob::Column::Id.in_subquery(in_cache))
+            .expr(Expr::col(blob::Column::Id))
+            .lock_with_behavior(LockType::Update, LockBehavior::SkipLocked)
+            .limit(1);
+        if let Some(comp) = compression {
+            matched_ids.and_where(blob::Column::Compression.eq(comp));
+        }
+        let incr_holders = Query::update()
+            .table(Blob)
+            .values([(
+                blob::Column::HoldersCount,
+                Expr::col(blob::Column::HoldersCount).add(one),
+            )])
+            .and_where(blob::Column::Id.in_subquery(matched_ids))
+            .returning_all()
+            .to_owned();
+        let stmt = self.get_database_backend().build(&incr_holders);
+
+        let guard = blob::Model::find_by_statement(stmt)
+            .one(self)
+            .await
+            .map_err(ServerError::database_error)?
+            .map(|blob| BlobGuard {
+                database: self.clone(),
+                blob,
+            });
+
+        Ok(guard)
+    }
+
     async fn bump_object_last_accessed(&self, object_id: i64) -> ServerResult<()> {
         let now = Utc::now();
 
@@ -396,6 +505,44 @@ impl Drop for ChunkGuard {
 
             if let Err(e) = database.execute_raw(stmt).await {
                 tracing::warn!("Failed to decrement holders count: {}", e);
+            }
+        });
+    }
+}
+
+impl BlobGuard {
+    pub fn from_locked(database: DatabaseConnection, blob: BlobModel) -> Self {
+        Self { database, blob }
+    }
+}
+
+impl Deref for BlobGuard {
+    type Target = BlobModel;
+
+    fn deref(&self) -> &Self::Target {
+        &self.blob
+    }
+}
+
+impl Drop for BlobGuard {
+    fn drop(&mut self) {
+        let database = self.database.clone();
+        let blob_id = self.blob.id;
+
+        task::spawn(async move {
+            let one = Value::Unsigned(Some(1));
+            let decr_holders = Query::update()
+                .table(Blob)
+                .values([(
+                    blob::Column::HoldersCount,
+                    Expr::col(blob::Column::HoldersCount).sub(one),
+                )])
+                .and_where(blob::Column::Id.eq(blob_id))
+                .to_owned();
+            let stmt = database.get_database_backend().build(&decr_holders);
+
+            if let Err(e) = database.execute_raw(stmt).await {
+                tracing::warn!("Failed to decrement blob holders count: {}", e);
             }
         });
     }

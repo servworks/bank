@@ -1,6 +1,7 @@
 pub mod access;
 pub mod admin;
-mod api;
+pub(crate) mod api;
+pub mod blobs;
 mod compression;
 pub mod config;
 pub mod core;
@@ -38,6 +39,7 @@ use tower_http::trace::TraceLayer;
 
 use crate::server::core::cache::CacheName;
 use access::http::{AuthState, apply_auth};
+use access::ssh_auth::EphemeralAuthStore;
 use config::{Config, StorageConfig};
 use database::migration::{Migrator, MigratorTrait};
 use error::{ErrorKind, ServerError, ServerResult};
@@ -58,6 +60,9 @@ pub struct StateInner {
 
     /// Handle to the storage backend.
     storage: OnceCell<Arc<StorageBackendImpl>>,
+
+    /// Ephemeral single-use codes and challenges for CLI login and SSH auth.
+    ephemeral_auth: EphemeralAuthStore,
 }
 
 /// Request state.
@@ -91,6 +96,7 @@ impl StateInner {
             config,
             database: OnceCell::new(),
             storage: OnceCell::new(),
+            ephemeral_auth: EphemeralAuthStore::new(),
         })
     }
 
@@ -207,22 +213,9 @@ async fn fallback(_: Uri) -> ServerResult<()> {
     Err(ErrorKind::NotFound.into())
 }
 
-/// Runs the API server until shutdown is requested.
-pub async fn run_api_server(
-    cli_listen: Option<SocketAddr>,
-    config: Config,
-    shutdown: CancellationToken,
-) -> Result<()> {
-    eprintln!("Starting API server...");
-
+/// Builds the fully-layered HTTP router and initialized server state.
+pub async fn build_router(config: Config) -> (Router, State) {
     let state = StateInner::new(config).await;
-
-    let listen = if let Some(cli_listen) = cli_listen {
-        cli_listen
-    } else {
-        state.config.listen.to_owned()
-    };
-
     let rest = Router::new()
         .merge(api::get_router())
         .fallback(fallback)
@@ -234,12 +227,33 @@ pub async fn run_api_server(
         .layer(Extension(state.clone()))
         .layer(TraceLayer::new_for_http())
         .layer(CatchPanicLayer::new());
+    (rest, state)
+}
+
+/// Runs the API server until shutdown is requested.
+pub async fn run_api_server(
+    cli_listen: Option<SocketAddr>,
+    config: Config,
+    shutdown: CancellationToken,
+) -> Result<()> {
+    eprintln!("Starting API server...");
+
+    let (rest, state) = build_router(config).await;
+
+    let listen = if let Some(cli_listen) = cli_listen {
+        cli_listen
+    } else {
+        state.config.listen.to_owned()
+    };
 
     eprintln!("Listening on {:?}...", listen);
 
     let listener = TcpListener::bind(&listen).await?;
 
-    let server = axum::serve(listener, rest);
+    let server = axum::serve(
+        listener,
+        rest.into_make_service_with_connect_info::<SocketAddr>(),
+    );
 
     let heartbeat_handle = if state.config.database.heartbeat {
         let state_clone = state.clone();

@@ -53,3 +53,18 @@ WantMassQuery: 1
     let parsed = super::from_str::<HypotheticalManifest>(manifest).unwrap();
     assert_eq!(parsed, expected);
 }
+
+#[test]
+fn test_rejects_crlf_line_injection() {
+    let injected_lf = HypotheticalManifest {
+        store_dir: PathBuf::from("/nix/store\nSig: forged:key"),
+        want_mass_query: true,
+    };
+    assert!(super::to_string(&injected_lf).is_err());
+
+    let injected_cr = HypotheticalManifest {
+        store_dir: PathBuf::from("/nix/store\rSig: forged:key"),
+        want_mass_query: true,
+    };
+    assert!(super::to_string(&injected_cr).is_err());
+}

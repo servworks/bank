@@ -1,3 +1,4 @@
+pub(crate) mod auth;
 mod cache_config;
 mod get_missing_paths;
 mod upload_path;
@@ -9,6 +10,7 @@ use axum::{
 
 pub(crate) fn get_router() -> Router {
     Router::new()
+        .merge(auth::get_router())
         .route(
             "/_api/v1/get-missing-paths",
             post(get_missing_paths::get_missing_paths),

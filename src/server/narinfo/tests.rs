@@ -26,7 +26,7 @@ Sig: cache.nixos.org-1:lo9EfNIL4eGRuNh7DTbAAffWPpI2SlYC/8uP7JnhgmfRIUNGhSbFe8qEa
             Path::new("/nix/store/xcp9cav49dmsjbwdjlmkjxj10gkpx553-hello-2.10"),
             narinfo.store_path
         );
-        assert_eq!(Path::new("/nix/store"), narinfo.store_dir());
+        assert_eq!(Path::new("/nix/store"), narinfo.store_dir().unwrap());
         assert_eq!(
             "nar/0nqgf15qfiacfxrgm2wkw0gwwncjqqzzalj8rs14w9srkydkjsk9.nar.xz",
             narinfo.url
@@ -109,7 +109,7 @@ Sig: cache.nixos.org-1:lo9EfNIL4eGRuNh7DTbAAffWPpI2SlYC/8uP7JnhgmfRIUNGhSbFe8qEa
 
     let narinfo = NarInfo::from_str(s).expect("Could not parse narinfo");
 
-    let fingerprint = narinfo.fingerprint();
+    let fingerprint = narinfo.fingerprint().unwrap();
 
     eprintln!(
         "Expected: {}",
@@ -123,6 +123,29 @@ Sig: cache.nixos.org-1:lo9EfNIL4eGRuNh7DTbAAffWPpI2SlYC/8uP7JnhgmfRIUNGhSbFe8qEa
     assert_eq!(correct_fingerprint, fingerprint.as_slice());
 
     public_key
-        .verify(&narinfo.fingerprint(), narinfo.signature().unwrap())
+        .verify(
+            &narinfo.fingerprint().unwrap(),
+            narinfo.signature().unwrap(),
+        )
         .expect("Could not verify signature");
+}
+
+#[test]
+fn store_dir_missing_parent_returns_err_instead_of_panic() {
+    let mut narinfo = NarInfo::from_str(
+        "StorePath: /nix/store/xcp9cav49dmsjbwdjlmkjxj10gkpx553-hello-2.10\n\
+         URL: nar/test.nar\n\
+         Compression: none\n\
+         NarHash: sha256:16mvl7v0ylzcg2n3xzjn41qhzbmgcn5iyarx16nn5l2r36n2kqci\n\
+         NarSize: 10\n\
+         References: \n",
+    )
+    .unwrap();
+    narinfo.store_path = PathBuf::from("/");
+    assert!(narinfo.store_dir().is_err());
+    assert!(narinfo.fingerprint().is_err());
+
+    narinfo.store_path = PathBuf::from("bare-name");
+    assert!(narinfo.store_dir().is_err());
+    assert!(narinfo.fingerprint().is_err());
 }

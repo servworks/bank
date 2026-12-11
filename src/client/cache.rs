@@ -60,6 +60,12 @@ impl FromStr for CacheRef {
     }
 }
 
+impl ServerName {
+    pub fn new_unchecked_env() -> Self {
+        Self(CacheName::new("env".to_string()).unwrap())
+    }
+}
+
 impl Deref for ServerName {
     type Target = CacheName;
 

@@ -1,32 +1,18 @@
-use std::str;
+use axum::http::{HeaderMap, HeaderValue, header::AUTHORIZATION};
+use oath::proxy::AuthScheme;
 
-use base64::{Engine, engine::general_purpose::STANDARD as BASE64_STANDARD};
-use lazy_static::lazy_static;
-use regex::Regex;
-
-lazy_static! {
-    static ref AUTHORIZATION_REGEX: Regex =
-        Regex::new(r"^(?i)((?P<bearer>bearer)|(?P<basic>basic))(?-i) (?P<rest>(.*))$").unwrap();
+pub fn extract_authorization_token(headers: &HeaderMap) -> Option<Result<String, ()>> {
+    match oath::proxy::parse_authorization_header(headers)? {
+        Ok(AuthScheme::Bearer(tok)) if !tok.is_empty() => Some(Ok(tok.to_owned())),
+        Ok(AuthScheme::Basic { pass, .. }) if !pass.is_empty() => Some(Ok(pass)),
+        _ => Some(Err(())),
+    }
 }
 
-/// Extracts the JWT from an Authorization header.
 pub fn parse_authorization_header(authorization: &str) -> Option<String> {
-    let captures = AUTHORIZATION_REGEX.captures(authorization)?;
-    let rest = captures.name("rest").unwrap().as_str();
-
-    if captures.name("bearer").is_some() {
-        // Bearer token
-        Some(rest.to_string())
-    } else {
-        // Basic auth
-        let bytes = BASE64_STANDARD.decode(rest).ok()?;
-
-        let user_pass = str::from_utf8(&bytes).ok()?;
-        let colon = user_pass.find(':')?;
-        let pass = &user_pass[colon + 1..];
-
-        Some(pass.to_string())
-    }
+    let mut headers = HeaderMap::new();
+    headers.insert(AUTHORIZATION, HeaderValue::from_str(authorization).ok()?);
+    extract_authorization_token(&headers)?.ok()
 }
 
 #[cfg(test)]

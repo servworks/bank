@@ -1,82 +1,62 @@
-use anyhow::{Result, anyhow};
-use chrono::{Duration as ChronoDuration, Utc};
+use anyhow::Result;
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use clap::Parser;
 use humantime::Duration;
+use sea_orm::Database;
 
 use crate::server::access::Token;
+use crate::server::admin::command::token::{KeyAlgArg, record_token_in_db};
 use crate::server::config::Config;
 use crate::server::core::cache::CacheNamePattern;
 
-/// Generate a new token.
-///
-/// For example, to generate a token for Alice with read-write access
-/// to any cache starting with `dev-` and read-only access to `prod`,
-/// expiring in 2 years:
-///
-/// $ bank admin make-token --sub "alice" --validity "2y" --pull "dev-*" --push "dev-*" --pull "prod"
+/// Generate a new token (legacy alias for `bank admin token create`).
 #[derive(Debug, Parser)]
 pub struct MakeToken {
+    /// Signing algorithm override (`hs512` or `mldsa65`).
+    #[clap(long, value_enum)]
+    alg: Option<KeyAlgArg>,
+
     /// The subject of the JWT token.
     #[clap(long)]
     sub: String,
 
     /// The validity period of the JWT token.
-    ///
-    /// You can use expressions like "2 years", "3 months"
-    /// and "1y".
     #[clap(long)]
     validity: Duration,
+
+    /// Grant full administrative privileges (`admin: true`).
+    #[clap(long)]
+    admin: bool,
 
     /// Dump the claims without signing and encoding it.
     #[clap(long)]
     dump_claims: bool,
 
     /// A cache that the token may pull from.
-    ///
-    /// The value may contain wildcards. Specify this flag multiple
-    /// times to allow multiple patterns.
-    #[clap(long = "pull", value_name = "PATTERN")]
+    #[clap(long = "pull", alias = "read", value_name = "PATTERN")]
     pull_patterns: Vec<CacheNamePattern>,
 
     /// A cache that the token may push to.
-    ///
-    /// The value may contain wildcards. Specify this flag multiple
-    /// times to allow multiple patterns.
-    #[clap(long = "push", value_name = "PATTERN")]
+    #[clap(long = "push", alias = "write", value_name = "PATTERN")]
     push_patterns: Vec<CacheNamePattern>,
 
     /// A cache that the token may delete store paths from.
-    ///
-    /// The value may contain wildcards. Specify this flag multiple
-    /// times to allow multiple patterns.
     #[clap(long = "delete", value_name = "PATTERN")]
     delete_patterns: Vec<CacheNamePattern>,
 
     /// A cache that the token may create.
-    ///
-    /// The value may contain wildcards. Specify this flag multiple
-    /// times to allow multiple patterns.
     #[clap(long = "create-cache", value_name = "PATTERN")]
     create_cache_patterns: Vec<CacheNamePattern>,
 
     /// A cache that the token may configure.
-    ///
-    /// The value may contain wildcards. Specify this flag multiple
-    /// times to allow multiple patterns.
     #[clap(long = "configure-cache", value_name = "PATTERN")]
     configure_cache_patterns: Vec<CacheNamePattern>,
 
     /// A cache that the token may configure retention/quota for.
-    ///
-    /// The value may contain wildcards. Specify this flag multiple
-    /// times to allow multiple patterns.
     #[clap(long = "configure-cache-retention", value_name = "PATTERN")]
     configure_cache_retention_patterns: Vec<CacheNamePattern>,
 
     /// A cache that the token may destroy.
-    ///
-    /// The value may contain wildcards. Specify this flag multiple
-    /// times to allow multiple patterns.
     #[clap(long = "destroy-cache", value_name = "PATTERN")]
     destroy_cache_patterns: Vec<CacheNamePattern>,
 }
@@ -94,9 +74,10 @@ pub async fn run(config: Config, sub: MakeToken) -> Result<()> {
     let duration = ChronoDuration::from_std(sub.validity.into())?;
     let exp = Utc::now()
         .checked_add_signed(duration)
-        .ok_or_else(|| anyhow!("Expiry timestamp overflowed"))?;
+        .ok_or_else(|| anyhow::anyhow!("Expiry timestamp overflowed"))?;
 
     let mut token = Token::new(sub.sub.to_owned(), &exp);
+    token.set_admin(sub.admin);
 
     grant_permissions!(token, &sub.pull_patterns, pull);
     grant_permissions!(token, &sub.push_patterns, push);
@@ -110,17 +91,39 @@ pub async fn run(config: Config, sub: MakeToken) -> Result<()> {
     );
     grant_permissions!(token, &sub.destroy_cache_patterns, destroy_cache);
 
-    if sub.dump_claims {
-        println!("{}", serde_json::to_string(token.opaque_claims())?);
-    } else {
-        let signature_type = config.jwt.signing_config.into();
+    let resolved = &config.resolved_auth;
 
-        let encoded_token = token.encode(
-            &signature_type,
-            &config.jwt.token_bound_issuer,
-            &config.jwt.token_bound_audiences,
+    if sub.dump_claims {
+        println!(
+            "{}",
+            serde_json::to_string(
+                &token
+                    .to_servworks_claims(resolved.issuer.as_deref(), resolved.audiences.as_ref(),)
+            )?
+        );
+    } else {
+        let (encoded_token, _) = resolved.keys.sign(
+            &token,
+            sub.alg.map(Into::into),
+            resolved.issuer.as_deref(),
+            resolved.audiences.as_ref(),
         )?;
-        println!("{}", encoded_token);
+
+        if let Ok(db) = Database::connect(&config.database.url).await
+            && let Some(jti) = token.jti()
+        {
+            let expires_at = DateTime::from_timestamp(token.expires_at_unix(), 0);
+            let _ = record_token_in_db(
+                &db,
+                jti.to_string(),
+                sub.sub.clone(),
+                sub.sub.clone(),
+                expires_at,
+            )
+            .await;
+        }
+
+        println!("{encoded_token}");
     }
 
     Ok(())

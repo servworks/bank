@@ -1,7 +1,12 @@
 //! HTTP API.
 
+pub(crate) mod artifacts;
 mod binary_cache;
-mod v1;
+mod blobs;
+mod lfs;
+mod oci;
+mod pins;
+pub(crate) mod v1;
 
 use axum::{Router, response::Html, routing::get};
 
@@ -13,5 +18,10 @@ pub(crate) fn get_router() -> Router {
     Router::new()
         .route("/", get(placeholder))
         .merge(binary_cache::get_router())
+        .merge(artifacts::get_router())
+        .merge(blobs::get_router())
+        .merge(pins::get_router())
+        .merge(lfs::get_router())
+        .merge(oci::get_router())
         .merge(v1::get_router())
 }

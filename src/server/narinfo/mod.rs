@@ -180,20 +180,27 @@ impl NarInfo {
     }
 
     /// Returns the store directory of this object.
-    pub fn store_dir(&self) -> &Path {
-        // FIXME: Validate store_path
-        self.store_path.parent().unwrap()
+    pub fn store_dir(&self) -> ServerResult<&Path> {
+        match self.store_path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => Ok(parent),
+            _ => Err(ErrorKind::RequestError(anyhow::anyhow!(
+                "store_path {:?} has no store directory",
+                self.store_path
+            ))
+            .into()),
+        }
     }
 
     /// Signs the narinfo and adds the signature to the narinfo.
-    pub fn sign(&mut self, keypair: &NixKeypair) {
-        let signature = self.sign_readonly(keypair);
+    pub fn sign(&mut self, keypair: &NixKeypair) -> ServerResult<()> {
+        let signature = self.sign_readonly(keypair)?;
         self.signature = Some(signature);
+        Ok(())
     }
 
     /// Returns the fingerprint of the object.
-    pub fn fingerprint(&self) -> Vec<u8> {
-        let store_dir = self.store_dir();
+    pub fn fingerprint(&self) -> ServerResult<Vec<u8>> {
+        let store_dir = self.store_dir()?;
         let mut fingerprint = b"1;".to_vec();
 
         // 1;{storePath};{narHash};{narSize};{commaDelimitedReferences}
@@ -224,13 +231,13 @@ impl NarInfo {
             }
         }
 
-        fingerprint
+        Ok(fingerprint)
     }
 
     /// Signs the narinfo with a keypair, returning the signature.
-    fn sign_readonly(&self, keypair: &NixKeypair) -> String {
-        let fingerprint = self.fingerprint();
-        keypair.sign(&fingerprint)
+    fn sign_readonly(&self, keypair: &NixKeypair) -> ServerResult<String> {
+        let fingerprint = self.fingerprint()?;
+        Ok(keypair.sign(&fingerprint))
     }
 }
 

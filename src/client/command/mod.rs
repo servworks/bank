@@ -1,6 +1,12 @@
+pub mod artifact;
 pub mod cache;
 pub mod get_closure;
 pub mod login;
+pub mod pin;
 pub mod push;
+pub mod release;
+pub mod server;
+pub mod ssh_key;
 pub mod r#use;
 pub mod watch_store;
+pub mod whoami;

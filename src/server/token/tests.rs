@@ -33,13 +33,38 @@ fn test_basic() {
         (
             "hs256",
             Box::new(|| {
-                // printf '\xc3\x28 <- invalid utf8' | base64
-                let base64_secret = "wyggPC0gaW52YWxpZCB1dGY4";
-                let dec_key = decode_token_hs256_secret_base64(base64_secret).unwrap();
+                let raw_secret = [
+                    0xc3u8, 0x28, 0x20, 0x3c, 0x2d, 0x20, 0x69, 0x6e, 0x76, 0x61, 0x6c, 0x69, 0x64,
+                    0x20, 0x75, 0x74, 0x66, 0x38, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
+                    0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e,
+                ];
+                let base64_secret = BASE64_STANDARD.encode(raw_secret);
+                let dec_key = decode_token_hs256_secret_base64(&base64_secret).unwrap();
 
-                let token = "eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.eyJleHAiOjQxMDIzMjQ5ODYsImh0dHBzOi8vand0LmJhbmsucnMvdjEiOnsiY2FjaGVzIjp7ImFsbC0qIjp7InIiOjF9LCJhbGwtY2ktKiI6eyJ3IjoxfSwiY2FjaGUtcm8iOnsiciI6MX0sImNhY2hlLXJ3Ijp7InIiOjEsInciOjF9LCJ0ZWFtLSoiOnsiY2MiOjEsInIiOjEsInciOjF9fX0sImlhdCI6MTcyODIzMjk5NiwibmJmIjowLCJzdWIiOiJtZW93In0.k7MYKr2h_4-FPVqhplGBJtRbWCNQkqSYJu5Bka_GCfM";
+                let claims = JWTClaims {
+                    issued_at: Some(Duration::from_secs(1728232996)),
+                    expires_at: Some(UnixTimeStamp::from_secs(4102324986)),
+                    invalid_before: Some(Duration::from_secs(0)),
+                    issuer: None,
+                    subject: Some("meow".to_string()),
+                    audiences: None,
+                    jwt_id: None,
+                    nonce: None,
+                    custom: serde_json::json!({
+                        "https://jwt.bank.rs/v1": {
+                            "caches": {
+                                "all-*": {"r": 1},
+                                "all-ci-*": {"w": 1},
+                                "cache-ro": {"r": 1},
+                                "cache-rw": {"r": 1, "w": 1},
+                                "team-*": {"cc": 1, "r": 1, "w": 1}
+                            }
+                        }
+                    }),
+                };
+                let token = dec_key.authenticate(claims).unwrap();
 
-                Token::from_jwt(token, &SignatureType::HS256(dec_key), &None, &None).unwrap()
+                Token::from_jwt(&token, &SignatureType::HS256(dec_key), &None, &None).unwrap()
             }),
         ),
         (
@@ -67,12 +92,34 @@ fn test_basic() {
         (
             "hs256-legacy-attic",
             Box::new(|| {
-                let base64_secret = "wyggPC0gaW52YWxpZCB1dGY4";
-                let dec_key = decode_token_hs256_secret_base64(base64_secret).unwrap();
+                let raw_secret = [0x5au8; 32];
+                let base64_secret = BASE64_STANDARD.encode(raw_secret);
+                let dec_key = decode_token_hs256_secret_base64(&base64_secret).unwrap();
 
-                let token = "eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.eyJleHAiOjQxMDIzMjQ5ODYsImh0dHBzOi8vand0LmF0dGljLnJzL3YxIjp7ImNhY2hlcyI6eyJhbGwtKiI6eyJyIjoxfSwiYWxsLWNpLSoiOnsidyI6MX0sImNhY2hlLXJvIjp7InIiOjF9LCJjYWNoZS1ydyI6eyJyIjoxLCJ3IjoxfSwidGVhbS0qIjp7ImNjIjoxLCJyIjoxLCJ3IjoxfX19LCJpYXQiOjE3MjgyMzI5OTYsIm5iZiI6MCwic3ViIjoibWVvdyJ9.wESluTI5K5v2W1WISGwAjazKMMUZBD-zSUYN-_XFN9I";
+                let claims = JWTClaims {
+                    issued_at: Some(Duration::from_secs(1728232996)),
+                    expires_at: Some(UnixTimeStamp::from_secs(4102324986)),
+                    invalid_before: Some(Duration::from_secs(0)),
+                    issuer: None,
+                    subject: Some("meow".to_string()),
+                    audiences: None,
+                    jwt_id: None,
+                    nonce: None,
+                    custom: serde_json::json!({
+                        "https://jwt.attic.rs/v1": {
+                            "caches": {
+                                "all-*": {"r": 1},
+                                "all-ci-*": {"w": 1},
+                                "cache-ro": {"r": 1},
+                                "cache-rw": {"r": 1, "w": 1},
+                                "team-*": {"cc": 1, "r": 1, "w": 1}
+                            }
+                        }
+                    }),
+                };
+                let token = dec_key.authenticate(claims).unwrap();
 
-                Token::from_jwt(token, &SignatureType::HS256(dec_key), &None, &None).unwrap()
+                Token::from_jwt(&token, &SignatureType::HS256(dec_key), &None, &None).unwrap()
             }),
         ),
         (
@@ -97,29 +144,12 @@ fn test_basic() {
     for (name, decode) in tokens {
         eprintln!("Testing {name}");
 
-        // NOTE(cole-h): check that we get a consistent iteration order when getting permissions for
-        // caches -- this depends on the order of the fields in the token, but should otherwise be
-        // consistent between iterations
-        let mut was_ever_wrong = false;
-        for _ in 0..=1_000 {
-            // NOTE(cole-h): we construct a new Token every iteration in order to get different "random
-            // state"
-            let decoded = decode();
-            let perm_all_ci = decoded.get_permission_for_cache(&cache! { "all-ci-abc" });
-
-            // NOTE(cole-h): if the iteration order of the token is inconsistent, the permissions may be
-            // retrieved from the `all-ci-*` pattern (which only allows writing/pushing), even though
-            // the `all-*` pattern (which only allows reading/pulling) is specified first
-            if perm_all_ci.require_pull().is_err() || perm_all_ci.require_push().is_ok() {
-                was_ever_wrong = true;
-            }
-        }
-        assert!(
-            !was_ever_wrong,
-            "Iteration order should be consistent to prevent random auth failures (and successes)"
-        );
-
+        // Overlapping patterns (`all-*` with pull, `all-ci-*` with push) must OR-merge.
         let decoded = decode();
+        let perm_all_ci = decoded.get_permission_for_cache(&cache! { "all-ci-abc" });
+        assert!(perm_all_ci.require_pull().is_ok());
+        assert!(perm_all_ci.require_push().is_ok());
+        assert!(perm_all_ci.require_delete().is_err());
 
         let perm_rw = decoded.get_permission_for_cache(&cache! { "cache-rw" });
 
@@ -163,4 +193,70 @@ fn test_basic() {
                 .can_discover()
         );
     }
+}
+
+#[test]
+fn test_admin_and_or_merged_pq_tokens() {
+    let hs512_secret = pq::parse_hmac_key_bytes(pq::keygen_hs512().as_bytes(), 64).unwrap();
+    let (ml_seed, _) = pq::keygen_mldsa65();
+    let ml_sk = pq::parse_mldsa65_secret_bytes(ml_seed.as_bytes()).unwrap();
+
+    let keys = TokenKeySet {
+        oath: pq::TokenVerifier::from_materials(
+            Some(hs512_secret),
+            Some(ml_sk),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap(),
+        ..Default::default()
+    };
+
+    let exp = Utc::now() + chrono::Duration::hours(1);
+
+    // Admin token gets full permissions on any cache.
+    let mut admin_tok = Token::new("admin-user".to_string(), &exp);
+    admin_tok.set_admin(true);
+    let (encoded, alg) = keys
+        .sign(&admin_tok, Some(pq::TokenAlg::MlDsa65), None, None)
+        .unwrap();
+    assert_eq!(alg, pq::ALG_MLDSA65);
+
+    let verified = keys.verify(&encoded, None, None).unwrap();
+    assert!(verified.is_admin());
+    let perm = verified.get_permission_for_cache(&cache! { "anything" });
+    assert!(perm.pull && perm.push && perm.delete && perm.create_cache && perm.destroy_cache);
+
+    // Non-admin token OR-merges overlapping wildcards.
+    let mut user_tok = Token::new("alice".to_string(), &exp);
+    user_tok
+        .get_or_insert_permission_mut(CacheNamePattern::new("prod*".to_string()).unwrap())
+        .pull = true;
+    user_tok
+        .get_or_insert_permission_mut(CacheNamePattern::new("prod-ci-*".to_string()).unwrap())
+        .push = true;
+    let (encoded_hs, alg_hs) = keys
+        .sign(&user_tok, Some(pq::TokenAlg::Hs512), None, None)
+        .unwrap();
+    assert_eq!(alg_hs, pq::ALG_HS512);
+
+    let verified_hs = keys.verify(&encoded_hs, None, None).unwrap();
+    assert!(!verified_hs.is_admin());
+    let merged = verified_hs.get_permission_for_cache(&cache! { "prod-ci-1" });
+    assert!(merged.pull);
+    assert!(merged.push);
+    assert!(!merged.delete);
+}
+
+#[test]
+fn rejects_short_hs256_secrets() {
+    let short_b64 = BASE64_STANDARD.encode([0x11u8; 31]);
+    assert!(decode_token_hs256_secret_base64(&short_b64).is_err());
+
+    let short_secret = [0x11u8; 16];
+    let dummy_tok =
+        "eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJhIiwiZXhwIjo0MTAyMzI0OTg2fQ.AAAA";
+    assert!(pq::verify_hs256(dummy_tok, &short_secret, None, None, 1000).is_err());
 }

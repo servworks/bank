@@ -1,21 +1,53 @@
 //! HTTP middlewares for access control.
 
-use crate::server::core::cache::CacheName;
-use crate::server::token::util::parse_authorization_header;
-use axum::{extract::Request, middleware::Next, response::Response};
-use sea_orm::DatabaseConnection;
+use std::net::SocketAddr;
+
+use axum::{
+    extract::{ConnectInfo, Request},
+    middleware::Next,
+    response::{IntoResponse, Response},
+};
+use indexmap::IndexMap;
+use oath::proxy::{extract_proxy_identity, get_single_header};
+use sea_orm::{DatabaseConnection, EntityTrait};
 use tokio::sync::OnceCell;
 
 use crate::server::access::{CachePermission, Token};
+use crate::server::config::ResolvedProxyAuth;
+use crate::server::core::cache::CacheName;
+use crate::server::database::entity::token::Entity as TokenEntity;
 use crate::server::database::{BankDatabase, entity::cache::CacheModel};
-use crate::server::error::ServerResult;
+use crate::server::error::{ErrorKind, ServerError, ServerResult};
+use crate::server::token::util::extract_authorization_token;
 use crate::server::{RequestState, State};
 
-/// Auth state.
+/// How the request was authenticated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthMethod {
+    Jwt,
+    Proxy,
+}
+
+impl AuthMethod {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Jwt => "jwt",
+            Self::Proxy => "proxy",
+        }
+    }
+}
+
+/// Authenticated identity stored on per-request state.
+#[derive(Debug)]
+pub struct AuthIdentity {
+    pub token: Token,
+    pub method: AuthMethod,
+}
+
+/// Per-request auth state.
 #[derive(Debug)]
 pub struct AuthState {
-    /// The JWT token.
-    pub token: OnceCell<Token>,
+    pub identity: OnceCell<AuthIdentity>,
 }
 
 impl Default for AuthState {
@@ -28,15 +60,29 @@ impl AuthState {
     /// Returns an auth state with no authenticated user and no permissions.
     pub fn new() -> Self {
         Self {
-            token: OnceCell::new(),
+            identity: OnceCell::new(),
         }
     }
 
-    /// Returns the username if it exists.
-    ///
-    /// Currently it's the `sub` claim of the JWT.
+    pub fn set_identity(&self, token: Token, method: AuthMethod) {
+        let _ = self.identity.set(AuthIdentity { token, method });
+    }
+
+    pub fn token(&self) -> Option<&Token> {
+        self.identity.get().map(|id| &id.token)
+    }
+
+    pub fn auth_method(&self) -> Option<AuthMethod> {
+        self.identity.get().map(|id| id.method)
+    }
+
+    pub fn is_admin(&self) -> bool {
+        self.token().is_some_and(Token::is_admin)
+    }
+
+    /// Returns the authenticated subject (`sub`), if present.
     pub fn username(&self) -> Option<&str> {
-        self.token.get().and_then(|token| token.sub())
+        self.token().and_then(Token::sub)
     }
 
     /// Finds and performs authorization for a cache.
@@ -49,7 +95,7 @@ impl AuthState {
     where
         F: FnOnce(CacheModel, &mut CachePermission) -> ServerResult<T>,
     {
-        let mut permission = if let Some(token) = self.token.get() {
+        let mut permission = if let Some(token) = self.token() {
             token.get_permission_for_cache(cache_name)
         } else {
             CachePermission::default()
@@ -84,7 +130,7 @@ impl AuthState {
         cache: &CacheName,
         grant_public_permissions: bool,
     ) -> CachePermission {
-        let mut permission = if let Some(token) = self.token.get() {
+        let mut permission = if let Some(token) = self.token() {
             token.get_permission_for_cache(cache)
         } else {
             CachePermission::default()
@@ -98,35 +144,97 @@ impl AuthState {
     }
 }
 
-/// Performs auth.
-pub async fn apply_auth(req: Request, next: Next) -> Response {
-    let token: Option<Token> = req
-        .headers()
-        .get("Authorization")
-        .and_then(|bytes| bytes.to_str().ok())
-        .and_then(parse_authorization_header)
-        .and_then(|jwt| {
-            let state = req.extensions().get::<State>().unwrap();
-            let signature_type = state.config.jwt.signing_config.clone().into();
+fn proxy_token_from_request(req: &Request, proxy: &ResolvedProxyAuth) -> Result<Option<Token>, ()> {
+    let peer_ip = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|c| c.0.ip());
+    let Some(id) =
+        extract_proxy_identity(&proxy.oath, req.headers(), peer_ip, false).map_err(|_| ())?
+    else {
+        return Ok(None);
+    };
 
-            let res_token = Token::from_jwt(
-                &jwt,
-                &signature_type,
-                &state.config.jwt.token_bound_issuer,
-                &state.config.jwt.token_bound_audiences,
-            );
-
-            if let Err(e) = &res_token {
-                tracing::debug!("Ignoring bad JWT token: {}", e);
+    let mut caches = IndexMap::new();
+    for group in &id.groups {
+        if let Some(group_caches) = proxy.cache_groups.get(group) {
+            for (pat, perm) in group_caches {
+                caches
+                    .entry(pat.clone())
+                    .or_insert_with(CachePermission::default)
+                    .merge(perm);
             }
+        }
+    }
 
-            res_token.ok()
-        });
+    Ok(Some(Token::from_proxy(id.sub, id.admin, caches)))
+}
 
-    if let Some(token) = token {
-        let req_state = req.extensions().get::<RequestState>().unwrap();
-        req_state.auth.token.set(token).unwrap();
-        tracing::trace!("Added valid token");
+/// Applies strict `Authorization` JWS auth, falling back to `[auth.proxy]` only when no
+/// `Authorization` header is present.
+pub async fn apply_auth(req: Request, next: Next) -> Response {
+    let state = req.extensions().get::<State>().unwrap().clone();
+    let req_state = req.extensions().get::<RequestState>().unwrap().clone();
+    let resolved = &state.config.resolved_auth;
+
+    if let Some(proxy) = &resolved.proxy
+        && (get_single_header(req.headers(), "x-proxy-secret").is_err()
+            || get_single_header(req.headers(), proxy.oath.header.as_str()).is_err()
+            || get_single_header(req.headers(), proxy.oath.groups_header.as_str()).is_err())
+    {
+        return ServerError::from(ErrorKind::Unauthorized).into_response();
+    }
+
+    if let Some(auth_res) = extract_authorization_token(req.headers()) {
+        let raw_token = match auth_res {
+            Ok(t) => t,
+            Err(()) => return ServerError::from(ErrorKind::Unauthorized).into_response(),
+        };
+
+        let token = match resolved.keys.verify(
+            &raw_token,
+            resolved.issuer.as_deref(),
+            resolved.audiences.as_ref(),
+        ) {
+            Ok(t) => t,
+            Err(e) => {
+                tracing::debug!("Rejecting invalid JWT/JWS: {}", e);
+                return ServerError::from(ErrorKind::Unauthorized).into_response();
+            }
+        };
+
+        if let Some(jti) = token.jti() {
+            let db = match state.database().await {
+                Ok(db) => db,
+                Err(e) => return e.into_response(),
+            };
+            match TokenEntity::find_by_id(jti.to_string()).one(db).await {
+                Ok(Some(row)) if row.revoked => {
+                    tracing::debug!("Rejecting revoked token jti={jti}");
+                    return ServerError::from(ErrorKind::Unauthorized).into_response();
+                }
+                Ok(None) if resolved.require_registered_jti => {
+                    tracing::debug!("Rejecting unregistered token jti={jti}");
+                    return ServerError::from(ErrorKind::Unauthorized).into_response();
+                }
+                Ok(_) => {}
+                Err(e) => return ServerError::database_error(e).into_response(),
+            }
+        } else if resolved.require_registered_jti {
+            tracing::debug!("Rejecting token without jti while require-registered-jti is enabled");
+            return ServerError::from(ErrorKind::Unauthorized).into_response();
+        }
+
+        req_state.auth.set_identity(token, AuthMethod::Jwt);
+        return next.run(req).await;
+    }
+
+    if let Some(proxy) = &resolved.proxy {
+        match proxy_token_from_request(&req, proxy) {
+            Ok(Some(token)) => req_state.auth.set_identity(token, AuthMethod::Proxy),
+            Ok(None) => {}
+            Err(()) => return ServerError::from(ErrorKind::Unauthorized).into_response(),
+        }
     }
 
     next.run(req).await

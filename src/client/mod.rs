@@ -8,14 +8,26 @@ pub mod nix_netrc;
 pub mod push;
 pub mod version;
 
+use std::path::PathBuf;
+
 use anyhow::Result;
+
+use cache::ServerName;
 
 pub fn init_logging() -> Result<()> {
     tracing_subscriber::fmt::init();
     Ok(())
 }
 
-pub async fn run_command(command: cli::Command) -> Result<()> {
-    let opts = cli::Opts { command };
+pub async fn run_command(
+    config: Option<PathBuf>,
+    server: Option<ServerName>,
+    command: cli::Command,
+) -> Result<()> {
+    let opts = cli::Opts {
+        config,
+        server,
+        command,
+    };
     cli::dispatch(opts).await
 }

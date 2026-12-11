@@ -51,6 +51,24 @@ pub enum ErrorKind {
     /// The requested object does not exist.
     NoSuchObject,
 
+    /// The requested artifact does not exist.
+    NoSuchArtifact,
+
+    /// Conflict: {0}
+    Conflict(String),
+
+    /// Too many requests: {0}
+    TooManyRequests(String),
+
+    /// Payload exceeds maximum allowed size: {0}
+    PayloadTooLarge(String),
+
+    /// Requested byte range is not satisfiable (total size {total}).
+    RangeNotSatisfiable { total: u64 },
+
+    /// This feature is disabled on this server.
+    FeatureDisabled,
+
     /// Invalid compression type "{name}".
     InvalidCompressionType { name: String },
 
@@ -156,13 +174,25 @@ impl IntoResponse for ServerError {
         let sanitized = kind.into_clients();
 
         let status_code = sanitized.http_status_code();
+        let mut extra_range: Option<String> = None;
+        if let ErrorKind::RangeNotSatisfiable { total } = &sanitized {
+            extra_range = Some(format!("bytes */{total}"));
+        }
         let error_response = ErrorResponse {
             code: status_code.as_u16(),
             message: sanitized.to_string(),
             error: sanitized.name().to_string(),
         };
 
-        (status_code, Json(error_response)).into_response()
+        let mut response = (status_code, Json(error_response)).into_response();
+        if let Some(range) = extra_range
+            && let Ok(val) = axum::http::HeaderValue::from_str(&range)
+        {
+            response
+                .headers_mut()
+                .insert(axum::http::header::CONTENT_RANGE, val);
+        }
+        response
     }
 }
 
@@ -174,6 +204,12 @@ impl ErrorKind {
             Self::InternalServerError => "InternalServerError",
 
             Self::NoSuchObject => "NoSuchObject",
+            Self::NoSuchArtifact => "NoSuchArtifact",
+            Self::Conflict(_) => "Conflict",
+            Self::TooManyRequests(_) => "TooManyRequests",
+            Self::PayloadTooLarge(_) => "PayloadTooLarge",
+            Self::RangeNotSatisfiable { .. } => "RangeNotSatisfiable",
+            Self::FeatureDisabled => "FeatureDisabled",
             Self::NoSuchCache => "NoSuchCache",
             Self::CacheAlreadyExists => "CacheAlreadyExists",
             Self::InvalidCompressionType { .. } => "InvalidCompressionType",
@@ -193,6 +229,7 @@ impl ErrorKind {
         match self {
             Self::NoSuchCache => Self::Unauthorized,
             Self::NoSuchObject => Self::Unauthorized,
+            Self::NoSuchArtifact => Self::Unauthorized,
             Self::AccessError(_) => Self::Unauthorized,
 
             _ => self,
@@ -221,6 +258,12 @@ impl ErrorKind {
             Self::AccessError(_) => StatusCode::FORBIDDEN,
             Self::NoSuchCache => StatusCode::NOT_FOUND,
             Self::NoSuchObject => StatusCode::NOT_FOUND,
+            Self::NoSuchArtifact => StatusCode::NOT_FOUND,
+            Self::Conflict(_) => StatusCode::CONFLICT,
+            Self::TooManyRequests(_) => StatusCode::TOO_MANY_REQUESTS,
+            Self::PayloadTooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
+            Self::RangeNotSatisfiable { .. } => StatusCode::RANGE_NOT_SATISFIABLE,
+            Self::FeatureDisabled => StatusCode::NOT_FOUND,
             Self::CacheAlreadyExists => StatusCode::BAD_REQUEST,
             Self::IncompleteNar => StatusCode::SERVICE_UNAVAILABLE,
             Self::ManifestSerializationError(_) => StatusCode::BAD_REQUEST,

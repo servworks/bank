@@ -16,6 +16,8 @@ use base64::{Engine, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use chrono::{Months, Utc};
 use rsa::pkcs1::EncodeRsaPrivateKey;
 use tokio::fs::{self, OpenOptions};
+use tokio::io::AsyncWriteExt;
+use uuid::Uuid;
 
 use crate::server::access::{SignatureType, Token, decode_token_rs256_secret_base64};
 use crate::server::config;
@@ -58,7 +60,17 @@ pub async fn run_oobe() -> Result<()> {
         .replace("%storage_path%", storage_path.to_str().unwrap())
         .replace("%token_rs256_secret_base64%", &rs256_secret_base64);
 
-    fs::write(&config_path, config_content.as_bytes()).await?;
+    let tmp_path = config_path.with_file_name(format!("server.toml.tmp-{}", Uuid::new_v4()));
+    {
+        let mut opts = OpenOptions::new();
+        opts.create_new(true).write(true);
+        #[cfg(unix)]
+        opts.mode(0o600);
+        let mut f = opts.open(&tmp_path).await?;
+        f.write_all(config_content.as_bytes()).await?;
+        f.sync_all().await?;
+    }
+    fs::rename(&tmp_path, &config_path).await?;
 
     // Generate a JWT token
     let root_token = {

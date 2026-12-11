@@ -128,6 +128,10 @@ impl CacheNamePattern {
         })
     }
 
+    pub fn as_str(&self) -> &str {
+        &self.pattern
+    }
+
     /// Tests if the pattern matches a name.
     pub fn matches(&self, name: &CacheName) -> bool {
         match &self.matcher {

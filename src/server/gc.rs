@@ -1,5 +1,6 @@
 //! Garbage collection.
 
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -16,13 +17,36 @@ use tokio_util::sync::CancellationToken;
 use tracing::instrument;
 
 use super::{State, StateInner};
+use crate::server::blobs::{
+    StagedChunk, claim_and_delete_upload_session, release_staged_chunk_holders,
+};
 use crate::server::config::Config;
+use crate::server::database::entity::artifact::{self, Entity as Artifact};
+use crate::server::database::entity::blob::{self, BlobState, Entity as Blob};
+use crate::server::database::entity::blob_chunkref::{self, Entity as BlobChunkRef};
 use crate::server::database::entity::cache::{self, Entity as Cache};
 use crate::server::database::entity::chunk::{self, ChunkState, Entity as Chunk};
 use crate::server::database::entity::chunkref::{self, Entity as ChunkRef};
+use crate::server::database::entity::lfs_object::{self, Entity as LfsObject};
 use crate::server::database::entity::nar::{self, Entity as Nar, NarState};
 use crate::server::database::entity::object::{self, Entity as Object};
+use crate::server::database::entity::oci_manifest::{self, Entity as OciManifest};
+use crate::server::database::entity::oci_manifest_blob::{self, Entity as OciManifestBlob};
+use crate::server::database::entity::pin::{self, Entity as Pin};
+use crate::server::database::entity::upload_session::{self, Entity as UploadSession};
 use crate::server::storage::StorageBackend;
+
+const OBJECT_DELETE_BATCH_SIZE: usize = 500;
+
+fn store_base(p: &str) -> &str {
+    p.rsplit('/').next().unwrap_or(p)
+}
+
+#[derive(Debug, FromQueryResult)]
+struct ObjectIdAndStorePath {
+    id: i64,
+    store_path: String,
+}
 
 #[derive(Debug, FromQueryResult)]
 struct CacheIdAndRetentionPeriod {
@@ -70,10 +94,40 @@ pub async fn run_garbage_collection_once(config: Config) -> Result<()> {
     tracing::info!("Running garbage collection...");
 
     let state = StateInner::new(config).await;
+    run_reap_expired_uploads(&state).await?;
     run_time_based_garbage_collection(&state).await?;
     run_reap_orphan_nars(&state).await?;
+    run_reap_orphan_blobs(&state).await?;
     run_reap_orphan_chunks(&state).await?;
 
+    Ok(())
+}
+
+/// Runs garbage collection against an existing initialized `State`.
+pub async fn run_garbage_collection_with_state(state: &State) -> Result<()> {
+    run_reap_expired_uploads(state).await?;
+    run_time_based_garbage_collection(state).await?;
+    run_reap_orphan_nars(state).await?;
+    run_reap_orphan_blobs(state).await?;
+    run_reap_orphan_chunks(state).await?;
+    Ok(())
+}
+
+async fn run_reap_expired_uploads(state: &State) -> Result<()> {
+    let db = state.database().await?;
+    let now = Utc::now();
+    let expired = UploadSession::find()
+        .filter(upload_session::Column::ExpiresAt.lt(now))
+        .all(db)
+        .await?;
+    for session in expired {
+        if !claim_and_delete_upload_session(db, &session).await? {
+            continue;
+        }
+        if let Ok(chunks) = serde_json::from_str::<Vec<StagedChunk>>(&session.chunks_json) {
+            release_staged_chunk_holders(db, &chunks).await;
+        }
+    }
     Ok(())
 }
 
@@ -102,6 +156,19 @@ async fn run_time_based_garbage_collection(state: &State) -> Result<()> {
         caches.len()
     );
 
+    // Delete artifacts with explicit expires_at <= now across all caches.
+    let expired_artifacts = Artifact::delete_many()
+        .filter(artifact::Column::ExpiresAt.is_not_null())
+        .filter(artifact::Column::ExpiresAt.lte(now))
+        .exec(db)
+        .await?;
+    if expired_artifacts.rows_affected > 0 {
+        tracing::info!(
+            "Deleted {} expired artifacts",
+            expired_artifacts.rows_affected
+        );
+    }
+
     let mut objects_deleted = 0;
 
     for cache in caches {
@@ -113,24 +180,108 @@ async fn run_time_based_garbage_collection(state: &State) -> Result<()> {
             )
         })?;
 
-        let deletion = Object::delete_many()
-            .filter(object::Column::CacheId.eq(cache.id))
-            .filter(object::Column::CreatedAt.lt(cutoff))
+        // Protect transitive closures of all pinned Nix store paths in this cache.
+        let pins = Pin::find()
+            .filter(pin::Column::CacheId.eq(cache.id))
+            .all(db)
+            .await?;
+
+        let protected_bases: HashSet<String> = if pins.is_empty() {
+            HashSet::new()
+        } else {
+            let all_objects = Object::find()
+                .filter(object::Column::CacheId.eq(cache.id))
+                .all(db)
+                .await?;
+            let by_base: HashMap<String, Vec<String>> = all_objects
+                .into_iter()
+                .map(|o| (store_base(&o.store_path).to_owned(), o.references.0))
+                .collect();
+            let mut visited = HashSet::new();
+            let mut queue: VecDeque<String> = pins
+                .into_iter()
+                .map(|p| store_base(&p.store_path).to_owned())
+                .collect();
+            while let Some(base) = queue.pop_front() {
+                if !visited.insert(base.clone()) {
+                    continue;
+                }
+                if let Some(refs) = by_base.get(&base) {
+                    for r in refs {
+                        let rb = store_base(r);
+                        if !visited.contains(rb) {
+                            queue.push_back(rb.to_owned());
+                        }
+                    }
+                }
+            }
+            visited
+        };
+
+        let deleted_for_cache: u64 = if protected_bases.is_empty() {
+            Object::delete_many()
+                .filter(object::Column::CacheId.eq(cache.id))
+                .filter(object::Column::CreatedAt.lt(cutoff))
+                .filter(
+                    object::Column::LastAccessedAt
+                        .is_null()
+                        .or(object::Column::LastAccessedAt.lt(cutoff)),
+                )
+                .exec(db)
+                .await?
+                .rows_affected
+        } else {
+            let candidates = Object::find()
+                .select_only()
+                .column(object::Column::Id)
+                .column(object::Column::StorePath)
+                .filter(object::Column::CacheId.eq(cache.id))
+                .filter(object::Column::CreatedAt.lt(cutoff))
+                .filter(
+                    object::Column::LastAccessedAt
+                        .is_null()
+                        .or(object::Column::LastAccessedAt.lt(cutoff)),
+                )
+                .into_model::<ObjectIdAndStorePath>()
+                .all(db)
+                .await?;
+            let ids_to_delete: Vec<i64> = candidates
+                .into_iter()
+                .filter(|obj| !protected_bases.contains(store_base(&obj.store_path)))
+                .map(|obj| obj.id)
+                .collect();
+            let mut total_deleted = 0u64;
+            for batch in ids_to_delete.chunks(OBJECT_DELETE_BATCH_SIZE) {
+                let res = Object::delete_many()
+                    .filter(object::Column::Id.is_in(batch.iter().copied()))
+                    .exec(db)
+                    .await?;
+                total_deleted += res.rows_affected;
+            }
+            total_deleted
+        };
+
+        // Non-immutable artifacts without explicit expires_at follow cache retention.
+        let _ = Artifact::delete_many()
+            .filter(artifact::Column::CacheId.eq(cache.id))
+            .filter(artifact::Column::Immutable.eq(false))
+            .filter(artifact::Column::ExpiresAt.is_null())
+            .filter(artifact::Column::CreatedAt.lt(cutoff))
             .filter(
-                object::Column::LastAccessedAt
+                artifact::Column::LastAccessedAt
                     .is_null()
-                    .or(object::Column::LastAccessedAt.lt(cutoff)),
+                    .or(artifact::Column::LastAccessedAt.lt(cutoff)),
             )
             .exec(db)
             .await?;
 
         tracing::info!(
             "Deleted {} objects from {} (ID {})",
-            deletion.rows_affected,
+            deleted_for_cache,
             cache.name,
             cache.id
         );
-        objects_deleted += deletion.rows_affected;
+        objects_deleted += deleted_for_cache;
     }
 
     tracing::info!("Deleted {} objects in total", objects_deleted);
@@ -170,6 +321,62 @@ async fn run_reap_orphan_nars(state: &State) -> Result<()> {
 }
 
 #[instrument(skip_all)]
+async fn run_reap_orphan_blobs(state: &State) -> Result<()> {
+    let db = state.database().await?;
+    let grace = ChronoDuration::from_std(state.config.artifacts.upload_session_ttl)
+        .unwrap_or_else(|_| ChronoDuration::hours(24));
+    let cutoff = Utc::now() - grace;
+
+    let in_artifact = Query::select()
+        .from(Artifact)
+        .expr(Expr::val(1))
+        .and_where(Expr::col((Artifact, artifact::Column::BlobId)).equals((Blob, blob::Column::Id)))
+        .to_owned();
+    let in_lfs = Query::select()
+        .from(LfsObject)
+        .expr(Expr::val(1))
+        .and_where(
+            Expr::col((LfsObject, lfs_object::Column::BlobId)).equals((Blob, blob::Column::Id)),
+        )
+        .to_owned();
+    let in_manifest = Query::select()
+        .from(OciManifest)
+        .expr(Expr::val(1))
+        .and_where(
+            Expr::col((OciManifest, oci_manifest::Column::BlobId)).equals((Blob, blob::Column::Id)),
+        )
+        .to_owned();
+    let in_manifest_blob = Query::select()
+        .from(OciManifestBlob)
+        .expr(Expr::val(1))
+        .and_where(
+            Expr::col((OciManifestBlob, oci_manifest_blob::Column::BlobId))
+                .equals((Blob, blob::Column::Id)),
+        )
+        .to_owned();
+
+    let orphan_blob_ids = Query::select()
+        .from(Blob)
+        .expr(blob::Column::Id.into_expr())
+        .and_where(blob::Column::State.eq(BlobState::Valid))
+        .and_where(blob::Column::HoldersCount.eq(0))
+        .and_where(blob::Column::CreatedAt.lt(cutoff))
+        .and_where(Expr::exists(in_artifact).not())
+        .and_where(Expr::exists(in_lfs).not())
+        .and_where(Expr::exists(in_manifest).not())
+        .and_where(Expr::exists(in_manifest_blob).not())
+        .lock_with_tables_behavior(LockType::Update, [Blob], LockBehavior::SkipLocked)
+        .to_owned();
+
+    let deletion = Blob::delete_many()
+        .filter(blob::Column::Id.in_subquery(orphan_blob_ids))
+        .exec(db)
+        .await?;
+    tracing::info!("Deleted {} orphan blobs", deletion.rows_affected);
+    Ok(())
+}
+
+#[instrument(skip_all)]
 async fn run_reap_orphan_chunks(state: &State) -> Result<()> {
     let db = state.database().await?;
     let storage = state.storage().await?;
@@ -189,7 +396,7 @@ async fn run_reap_orphan_chunks(state: &State) -> Result<()> {
         }
     };
 
-    // find all orphan chunks...
+    // Chunks are orphaned only when unreferenced by BOTH Nix chunkref AND generic blob_chunkref.
     let orphan_chunk_ids = Query::select()
         .from(Chunk)
         .expr(chunk::Column::Id.into_expr())
@@ -199,7 +406,14 @@ async fn run_reap_orphan_chunks(state: &State) -> Result<()> {
                 .into_expr()
                 .eq(chunk::Column::Id.into_expr()),
         )
+        .left_join(
+            BlobChunkRef,
+            blob_chunkref::Column::ChunkId
+                .into_expr()
+                .eq(chunk::Column::Id.into_expr()),
+        )
         .and_where(chunkref::Column::Id.is_null())
+        .and_where(blob_chunkref::Column::Id.is_null())
         .and_where(chunk::Column::State.eq(ChunkState::Valid))
         .and_where(chunk::Column::HoldersCount.eq(0))
         .lock_with_tables_behavior(LockType::Update, [Chunk], LockBehavior::SkipLocked)

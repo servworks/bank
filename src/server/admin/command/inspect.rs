@@ -6,9 +6,14 @@ use chrono::{DateTime, Duration, Utc};
 use clap::{Parser, Subcommand};
 use sea_orm::ActiveValue::Set;
 use sea_orm::sea_query::{Expr, OnConflict};
-use sea_orm::{ColumnTrait, Database, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder};
+use sea_orm::{
+    ColumnTrait, Database, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder,
+};
 use serde::Serialize;
 
+use crate::server::blobs::{
+    StagedChunk, claim_and_delete_upload_session, release_staged_chunk_holders,
+};
 use crate::server::config::Config;
 use crate::server::core::cache::CacheName;
 use crate::server::core::signing::NixKeypair;
@@ -18,6 +23,7 @@ use crate::server::database::entity::{
     chunk::{ChunkState, Entity as Chunk},
     nar::Entity as Nar,
     object::{self, Entity as Object},
+    upload_session::{self, Entity as UploadSession},
 };
 
 #[derive(Debug, Parser)]
@@ -156,6 +162,12 @@ struct StatsInfo {
     deleted_chunks: usize,
     nar_count: usize,
     nar_size_bytes: i64,
+    blob_count: usize,
+    blob_size_bytes: i64,
+    artifact_count: usize,
+    pin_count: usize,
+    lfs_object_count: usize,
+    oci_manifest_count: usize,
 }
 
 #[derive(Serialize)]
@@ -369,6 +381,20 @@ async fn destroy_cache_db(
         .one(db)
         .await?
         .ok_or_else(|| anyhow!("no such cache: {name}"))?;
+
+    let sessions = UploadSession::find()
+        .filter(upload_session::Column::CacheId.eq(existing.id))
+        .all(db)
+        .await?;
+    for session in sessions {
+        if claim_and_delete_upload_session(db, &session)
+            .await
+            .map_err(|e| anyhow!("{e}"))?
+            && let Ok(staged) = serde_json::from_str::<Vec<StagedChunk>>(&session.chunks_json)
+        {
+            release_staged_chunk_holders(db, &staged).await;
+        }
+    }
 
     let rows_affected = if soft_delete {
         Cache::update_many()
@@ -642,10 +668,12 @@ async fn prune_objects_db(
     let deleted_paths: Vec<String> = doomed.iter().map(|o| o.store_path.clone()).collect();
     if !dry_run && !doomed.is_empty() {
         let ids: Vec<i64> = doomed.iter().map(|o| o.id).collect();
-        Object::delete_many()
-            .filter(object::Column::Id.is_in(ids))
-            .exec(db)
-            .await?;
+        for batch in ids.chunks(500) {
+            Object::delete_many()
+                .filter(object::Column::Id.is_in(batch.iter().copied()))
+                .exec(db)
+                .await?;
+        }
     }
 
     Ok(PruneInfo {
@@ -742,12 +770,36 @@ async fn stats_db(db: &DatabaseConnection) -> Result<StatsInfo> {
     let nar_count = nars.len();
     let nar_size_bytes: i64 = nars.iter().map(|n| n.nar_size).sum();
 
+    let blobs = crate::server::database::entity::blob::Entity::find()
+        .all(db)
+        .await?;
+    let blob_count = blobs.len();
+    let blob_size_bytes: i64 = blobs.iter().map(|b| b.size).sum();
+    let artifact_count = crate::server::database::entity::artifact::Entity::find()
+        .count(db)
+        .await? as usize;
+    let pin_count = crate::server::database::entity::pin::Entity::find()
+        .count(db)
+        .await? as usize;
+    let lfs_object_count = crate::server::database::entity::lfs_object::Entity::find()
+        .count(db)
+        .await? as usize;
+    let oci_manifest_count = crate::server::database::entity::oci_manifest::Entity::find()
+        .count(db)
+        .await? as usize;
+
     Ok(StatsInfo {
         stored_bytes,
         valid_chunks,
         deleted_chunks,
         nar_count,
         nar_size_bytes,
+        blob_count,
+        blob_size_bytes,
+        artifact_count,
+        pin_count,
+        lfs_object_count,
+        oci_manifest_count,
     })
 }
 
@@ -758,8 +810,16 @@ pub async fn run_stats(config: Config, cmd: StatsCmd) -> Result<()> {
         println!("{}", serde_json::to_string(&info)?);
     } else {
         println!(
-            "stored={} bytes valid_chunks={} deleted_chunks={} nars={}",
-            info.stored_bytes, info.valid_chunks, info.deleted_chunks, info.nar_count
+            "stored={} bytes valid_chunks={} deleted_chunks={} nars={} blobs={} artifacts={} pins={} lfs={} oci={}",
+            info.stored_bytes,
+            info.valid_chunks,
+            info.deleted_chunks,
+            info.nar_count,
+            info.blob_count,
+            info.artifact_count,
+            info.pin_count,
+            info.lfs_object_count,
+            info.oci_manifest_count,
         );
     }
     Ok(())
@@ -916,9 +976,32 @@ mod tests {
         let hard_cache =
             create_cache_db(&db, "ephemeral", false, "/nix/store".to_owned(), 41, vec![]).await?;
         assert_eq!(hard_cache.name, "ephemeral");
+
+        let eph_row = Cache::find()
+            .filter(cache::Column::Name.eq("ephemeral"))
+            .one(&db)
+            .await?
+            .unwrap();
+        let now = Utc::now().to_rfc3339();
+        let exp = (Utc::now() + Duration::hours(1)).to_rfc3339();
+        db.execute_unprepared(&format!(
+            "INSERT INTO chunk (id, state, chunk_hash, chunk_size, file_hash, file_size, compression, remote_file, remote_file_id, holders_count, created_at) \
+             VALUES (99, 'V', 'sha256:99', 10, 'sha256:99', 10, 'none', '{{\"Local\":{{\"name\":\"u\"}}}}', 'u', 1, '{now}');"
+        ))
+        .await?;
+        db.execute_unprepared(&format!(
+            "INSERT INTO upload_session (id, cache_id, created_by, compression, bytes_received, chunks_json, expires_at, created_at) \
+             VALUES ('sess-1', {}, 'admin', 'none', 10, '[{{\"chunk_id\":99,\"offset\":0,\"length\":10}}]', '{exp}', '{now}');",
+            eph_row.id
+        ))
+        .await?;
+
         let hard = destroy_cache_db(&db, "ephemeral", false).await?;
         assert!(hard.deleted && !hard.soft_deleted);
         assert!(destroy_cache_db(&db, "ephemeral", false).await.is_err());
+
+        let chunk_after = Chunk::find_by_id(99).one(&db).await?.unwrap();
+        assert_eq!(chunk_after.holders_count, 0);
 
         Ok(())
     }

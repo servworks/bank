@@ -131,6 +131,33 @@ interval = "12 hours"
 # disabled by default. You can enable it on a per-cache basis.
 #default-retention-period = "6 months"
 
+# Generic artifacts, Git releases, native pins, Git LFS, and OCI registry
+#[artifacts]
+#max-blob-size = 10737418240 # 10 GiB
+#upload-session-ttl = "24 hours"
+#default-compression = "auto" # "auto", "none", or "zstd"
+#default-pin-cache = "packages" # target cache for unprefixed /-/pins/{name}
+#enable-lfs = true
+#enable-oci = true
+
+# Unified post-quantum token & reverse-proxy auth (preferred over legacy [jwt]):
+#[auth.token]
+#hs512-secret-file = "/run/credentials/bank.service/token-hs512"
+#mldsa65-secret-file = "/run/credentials/bank.service/token-mldsa65"
+#mldsa65-pubkey-file = "/etc/bank/token-mldsa65.pub"
+#hs256-secret-file = "/run/credentials/bank.service/token-hs256"
+#issuer = "https://auth.servworks.dev/"
+#audience = "bank"
+#require-registered-jti = false
+#
+#[auth.proxy]
+#trusted-proxies = ["127.0.0.1", "::1"]
+#trusted-unix-socket = false
+#proxy-secret-file = "/run/credentials/bank.service/proxy-secret"
+#header = "X-Forwarded-Preferred-Username"
+#groups-header = "X-Forwarded-Groups"
+#admin-group = "servworks_admins"
+
 [jwt]
 # WARNING: Changing _anything_ in this section will break any existing
 # tokens. If you need to regenerate them, ensure that you use the the

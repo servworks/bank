@@ -17,6 +17,10 @@ mod m20230112_000006_add_nar_completeness_hint;
 mod m20260508_000001_add_chunk_state_holders_index;
 mod m20260611_000001_add_nar_state_holders_index;
 mod m20260624_000001_remove_chunk_recovery;
+mod m20261210_000001_create_token_table;
+mod m20261210_000002_create_ssh_key_table;
+mod m20261210_000003_create_generic_artifacts_tables;
+mod m20261210_000004_create_cache_blob_and_manifest_blob;
 
 pub struct Migrator;
 
@@ -39,6 +43,10 @@ impl MigratorTrait for Migrator {
             Box::new(m20260508_000001_add_chunk_state_holders_index::Migration),
             Box::new(m20260611_000001_add_nar_state_holders_index::Migration),
             Box::new(m20260624_000001_remove_chunk_recovery::Migration),
+            Box::new(m20261210_000001_create_token_table::Migration),
+            Box::new(m20261210_000002_create_ssh_key_table::Migration),
+            Box::new(m20261210_000003_create_generic_artifacts_tables::Migration),
+            Box::new(m20261210_000004_create_cache_blob_and_manifest_blob::Migration),
         ]
     }
 }

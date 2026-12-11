@@ -8,6 +8,9 @@ use sea_orm::sea_query::{Expr, OnConflict};
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 use tracing::instrument;
 
+use crate::server::blobs::{
+    StagedChunk, claim_and_delete_upload_session, release_staged_chunk_holders,
+};
 use crate::server::core::api::v1::cache_config::{
     CacheConfig, CreateCacheRequest, KeypairConfig, RetentionPeriodConfig,
 };
@@ -15,6 +18,7 @@ use crate::server::core::cache::CacheName;
 use crate::server::core::signing::NixKeypair;
 use crate::server::database::entity::Json as DbJson;
 use crate::server::database::entity::cache::{self, Entity as Cache};
+use crate::server::database::entity::upload_session::{self, Entity as UploadSession};
 use crate::server::error::{ErrorKind, ServerError, ServerResult};
 use crate::server::{RequestState, State};
 
@@ -150,6 +154,20 @@ pub(crate) async fn destroy_cache(
             Ok(cache)
         })
         .await?;
+
+    // Release staged chunk holders from any active upload sessions of this cache before deletion.
+    let sessions = UploadSession::find()
+        .filter(upload_session::Column::CacheId.eq(cache.id))
+        .all(database)
+        .await
+        .map_err(ServerError::database_error)?;
+    for session in sessions {
+        if claim_and_delete_upload_session(database, &session).await?
+            && let Ok(staged) = serde_json::from_str::<Vec<StagedChunk>>(&session.chunks_json)
+        {
+            release_staged_chunk_holders(database, &staged).await;
+        }
+    }
 
     if state.config.soft_delete_caches {
         // Perform soft deletion

@@ -13,19 +13,24 @@ let
 
   format = pkgs.formats.toml { };
 
-  checkedConfigFile =
-    pkgs.runCommand "checked-bank-server.toml"
-      {
-        configFile = cfg.configFile;
-      }
-      ''
-        cat $configFile
+  usesRuntimeAuthFiles = cfg.credentials != { } || (cfg.settings.auth or null) != null;
 
-        export BANK_SERVER_TOKEN_HS256_SECRET_BASE64="dGVzdCBzZWNyZXQ="
-        export BANK_SERVER_DATABASE_URL="sqlite://:memory:"
-        ${cfg.package}/bin/bank serve --mode check-config -f $configFile
-        cat <$configFile >$out
-      '';
+  checkedConfigFile =
+    if usesRuntimeAuthFiles then
+      cfg.configFile
+    else
+      pkgs.runCommand "checked-bank-server.toml"
+        {
+          configFile = cfg.configFile;
+        }
+        ''
+          cat $configFile
+
+          export BANK_SERVER_TOKEN_HS256_SECRET_BASE64="MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY="
+          export BANK_SERVER_DATABASE_URL="sqlite://:memory:"
+          ${cfg.package}/bin/bank serve --mode check-config -f $configFile
+          cat <$configFile >$out
+        '';
 
   bankAdminShim = pkgs.writeShellScript "bank-admin-shim" ''
     if [ -n "$BANK_ADMIN_PWD" ]; then
@@ -38,22 +43,37 @@ let
     exec ${cfg.package}/bin/bank admin -f ${checkedConfigFile} "$@"
   '';
 
-  bankAdminWrapper = pkgs.writeShellScriptBin "bank-admin" ''
-    exec systemd-run \
-      --quiet \
-      --pipe \
-      --pty \
-      --wait \
-      --collect \
-      --service-type=exec \
-      --property=EnvironmentFile=${cfg.environmentFile} \
-      --property=DynamicUser=yes \
-      --property=User=${cfg.user} \
-      --property=Environment=BANK_ADMIN_PWD=$(pwd) \
-      --working-directory / \
-      -- \
-      ${bankAdminShim} "$@"
-  '';
+  bankAdminWrapper =
+    let
+      systemdRunArgs = lib.filter (s: s != "") (
+        [
+          "--quiet"
+          "--pipe"
+          "--pty"
+          "--wait"
+          "--collect"
+          "--service-type=exec"
+        ]
+        ++ lib.optional (cfg.environmentFile != null) "--property=EnvironmentFile=${cfg.environmentFile}"
+        ++ map (c: "--property=LoadCredential=${c}") (
+          lib.mapAttrsToList (name: path: "${name}:${path}") cfg.credentials
+        )
+        ++ [
+          "--property=DynamicUser=yes"
+          "--property=User=${cfg.user}"
+          "--property=Group=${cfg.group}"
+          "--property=StateDirectory=bank"
+          ''"--property=Environment=BANK_ADMIN_PWD=$(pwd)"''
+          "--working-directory /"
+          "--"
+        ]
+      );
+    in
+    pkgs.writeShellScriptBin "bank-admin" ''
+      exec systemd-run \
+        ${lib.concatStringsSep " \\\n        " systemdRunArgs} \
+        ${bankAdminShim} "$@"
+    '';
 
   hasLocalPostgresDB =
     let
@@ -92,6 +112,12 @@ in
         '';
         type = types.nullOr types.path;
         default = null;
+      };
+
+      credentials = lib.mkOption {
+        type = types.attrsOf types.str;
+        default = { };
+        description = "systemd LoadCredential entries (name -> host path) exposed under /run/credentials/bank.service/<name>.";
       };
 
       user = lib.mkOption {
@@ -166,24 +192,43 @@ in
   config = lib.mkIf cfg.enable {
     assertions = [
       {
-        assertion = cfg.environmentFile != null;
+        assertion = cfg.environmentFile != null || (cfg.settings.auth or null) != null;
         message = ''
-          <option>services.bank.environmentFile</option> is not set.
-
-          Run `openssl genrsa -traditional -out private_key.pem 4096 | base64 -w0` and create a file with the following contents:
-
-          BANK_SERVER_TOKEN_RS256_SECRET_BASE64="output from command"
-
-          Then, set `services.bank.environmentFile` to the quoted absolute path of the file.
+          Either <option>services.bank.environmentFile</option> or <option>services.bank.settings.auth</option> must be configured.
         '';
       }
       {
-        assertion = !lib.isStorePath cfg.environmentFile;
+        assertion = cfg.environmentFile == null || !lib.isStorePath cfg.environmentFile;
         message = ''
           <option>services.bank.environmentFile</option> points to a path in the Nix store. The Nix store is globally readable.
 
           You should use a quoted absolute path to prevent leaking secrets in the Nix store.
         '';
+      }
+      {
+        assertion = lib.all (path: lib.hasPrefix "/" path && !lib.hasPrefix "/nix/store/" path) (builtins.attrValues cfg.credentials);
+        message = "services.bank.credentials source files must be absolute runtime paths outside the Nix store.";
+      }
+      {
+        assertion =
+          let
+            tokenCfg = cfg.settings.auth.token or { };
+            proxyCfg = cfg.settings.auth.proxy or { };
+            secretFiles = lib.filter (p: p != null) [
+              (tokenCfg.hs512-secret-file or null)
+              (tokenCfg.hs512_secret_file or null)
+              (tokenCfg.mldsa65-secret-file or null)
+              (tokenCfg.mldsa65_secret_file or null)
+              (tokenCfg.mldsa65-pubkey-file or null)
+              (tokenCfg.mldsa65_pubkey_file or null)
+              (tokenCfg.hs256-secret-file or null)
+              (tokenCfg.hs256_secret_file or null)
+              (proxyCfg.proxy-secret-file or null)
+              (proxyCfg.proxy_secret_file or null)
+            ];
+          in
+          lib.all (p: !lib.hasPrefix "/nix/store/" (toString p)) secretFiles;
+        message = "services.bank.settings.auth.token.*-file and auth.proxy.proxy-secret-file must not point into /nix/store/.";
       }
     ];
 
@@ -206,7 +251,10 @@ in
 
       serviceConfig = {
         ExecStart = "${cfg.package}/bin/bank serve -f ${checkedConfigFile} --mode ${cfg.mode}";
-        EnvironmentFile = cfg.environmentFile;
+        EnvironmentFile = lib.mkIf (cfg.environmentFile != null) cfg.environmentFile;
+        LoadCredential = lib.mkIf (cfg.credentials != { }) (
+          lib.mapAttrsToList (name: path: "${name}:${path}") cfg.credentials
+        );
         StateDirectory = "bank"; # for usage with local storage and sqlite
         DynamicUser = true;
         User = cfg.user;

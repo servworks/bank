@@ -36,6 +36,7 @@ use crate::server::core::api::v1::upload_path::{
 use crate::server::core::chunking::chunk_stream;
 use crate::server::core::hash::Hash;
 use crate::server::core::io::{HashReader, read_chunk_async};
+use crate::server::core::nix_store::StorePathHash;
 use crate::server::core::util::Finally;
 use crate::server::error::{ErrorKind, ServerError, ServerResult};
 use crate::server::narinfo::Compression;
@@ -72,6 +73,71 @@ struct UploadChunkResult {
 
 trait UploadPathNarInfoExt {
     fn to_active_model(&self) -> object::ActiveModel;
+}
+
+fn is_valid_nix_store_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 211
+        && name != "."
+        && name != ".."
+        && name.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.' | b'_' | b'?' | b'=')
+        })
+}
+
+fn reject_control_chars(value: &str, label: &str) -> ServerResult<()> {
+    if value.contains('\r') || value.contains('\n') || value.chars().any(char::is_control) {
+        return Err(ErrorKind::RequestError(anyhow!(
+            "invalid {label}: must not contain CR, LF, or control characters"
+        ))
+        .into());
+    }
+    Ok(())
+}
+
+fn validate_upload_info(upload_info: &UploadPathNarInfo, store_dir: &str) -> ServerResult<()> {
+    let dir = store_dir.trim_end_matches('/');
+    let expected_prefix = format!("{dir}/{}-", upload_info.store_path_hash.as_str());
+    let name = upload_info
+        .store_path
+        .strip_prefix(&expected_prefix)
+        .ok_or_else(|| {
+            ErrorKind::RequestError(anyhow!("store_path must start with {expected_prefix:?}"))
+        })?;
+    if !is_valid_nix_store_name(name) {
+        return Err(ErrorKind::RequestError(anyhow!(
+            "invalid store_path name component {:?}",
+            name
+        ))
+        .into());
+    }
+
+    for r in &upload_info.references {
+        let Some((hash, ref_name)) = r.split_once('-') else {
+            return Err(ErrorKind::RequestError(anyhow!(
+                "invalid reference {r:?}: expected <32-nixbase32>-<name>"
+            ))
+            .into());
+        };
+        if StorePathHash::new(hash.to_owned()).is_err() || !is_valid_nix_store_name(ref_name) {
+            return Err(ErrorKind::RequestError(anyhow!("invalid reference {r:?}")).into());
+        }
+    }
+
+    if let Some(deriver) = &upload_info.deriver {
+        reject_control_chars(deriver, "deriver")?;
+    }
+    if let Some(system) = &upload_info.system {
+        reject_control_chars(system, "system")?;
+    }
+    if let Some(ca) = &upload_info.ca {
+        reject_control_chars(ca, "ca")?;
+    }
+    for sig in &upload_info.sigs {
+        reject_control_chars(sig, "sig")?;
+    }
+
+    Ok(())
 }
 
 /// Uploads a new object to the cache.
@@ -146,6 +212,8 @@ pub(crate) async fn upload_path(
             Ok(cache)
         })
         .await?;
+
+    validate_upload_info(&upload_info, &cache.store_dir)?;
 
     let username = req_state.auth.username().map(str::to_string);
 
