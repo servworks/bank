@@ -13,7 +13,23 @@ let
 
   format = pkgs.formats.toml { };
 
-  usesRuntimeAuthFiles = cfg.credentials != { } || (cfg.settings.auth or null) != null;
+  storageSecretFiles =
+    let
+      storageCfg = cfg.settings.storage or { };
+    in
+    lib.filter (p: p != null) [
+      (storageCfg.access_key_file or null)
+      (storageCfg.access-key-file or null)
+      (storageCfg.secret_key_file or null)
+      (storageCfg.secret-key-file or null)
+      (storageCfg.token_file or null)
+      (storageCfg.token-file or null)
+    ];
+
+  usesRuntimeAuthFiles =
+    cfg.credentials != { }
+    || (cfg.settings.auth or null) != null
+    || storageSecretFiles != [ ];
 
   checkedConfigFile =
     if usesRuntimeAuthFiles then
@@ -177,6 +193,17 @@ in
         default = "monolithic";
       };
 
+      logFormat = lib.mkOption {
+        description = ''
+          Log output format for the bank server (sets `BANK_LOG_FORMAT`).
+        '';
+        type = types.enum [
+          "pretty"
+          "json"
+        ];
+        default = "pretty";
+      };
+
       # Internal flags
       useFlakeCompatOverlay = lib.mkOption {
         description = ''
@@ -214,21 +241,25 @@ in
           let
             tokenCfg = cfg.settings.auth.token or { };
             proxyCfg = cfg.settings.auth.proxy or { };
-            secretFiles = lib.filter (p: p != null) [
-              (tokenCfg.hs512-secret-file or null)
-              (tokenCfg.hs512_secret_file or null)
-              (tokenCfg.mldsa65-secret-file or null)
-              (tokenCfg.mldsa65_secret_file or null)
-              (tokenCfg.mldsa65-pubkey-file or null)
-              (tokenCfg.mldsa65_pubkey_file or null)
-              (tokenCfg.hs256-secret-file or null)
-              (tokenCfg.hs256_secret_file or null)
-              (proxyCfg.proxy-secret-file or null)
-              (proxyCfg.proxy_secret_file or null)
-            ];
+            secretFiles =
+              lib.filter (p: p != null) [
+                (tokenCfg.hs512-secret-file or null)
+                (tokenCfg.hs512_secret_file or null)
+                (tokenCfg.mldsa65-secret-file or null)
+                (tokenCfg.mldsa65_secret_file or null)
+                (tokenCfg.mldsa65-pubkey-file or null)
+                (tokenCfg.mldsa65_pubkey_file or null)
+                (tokenCfg.hs256-secret-file or null)
+                (tokenCfg.hs256_secret_file or null)
+                (tokenCfg.revocation-webhook-secret-file or null)
+                (tokenCfg.revocation_webhook_secret_file or null)
+                (proxyCfg.proxy-secret-file or null)
+                (proxyCfg.proxy_secret_file or null)
+              ]
+              ++ storageSecretFiles;
           in
           lib.all (p: !lib.hasPrefix "/nix/store/" (toString p)) secretFiles;
-        message = "services.bank.settings.auth.token.*-file and auth.proxy.proxy-secret-file must not point into /nix/store/.";
+        message = "services.bank.settings.auth.token.*-file, auth.proxy.proxy-secret-file, and storage.*-file must not point into /nix/store/.";
       }
     ];
 
@@ -248,6 +279,10 @@ in
       after = [ "network-online.target" ] ++ lib.optionals hasLocalPostgresDB [ "postgresql.service" ];
       requires = lib.optionals hasLocalPostgresDB [ "postgresql.service" ];
       wants = [ "network-online.target" ];
+
+      environment = {
+        BANK_LOG_FORMAT = cfg.logFormat;
+      };
 
       serviceConfig = {
         ExecStart = "${cfg.package}/bin/bank serve -f ${checkedConfigFile} --mode ${cfg.mode}";

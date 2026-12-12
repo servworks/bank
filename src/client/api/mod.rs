@@ -19,7 +19,7 @@ use serde::Deserialize;
 use crate::client::config::ServerConfig;
 use crate::client::version::BANK_DISTRIBUTOR;
 use crate::server::api::v1::auth::{
-    SshChallengeResponse, SshKeyResponse, TokenExchangeResponse, WhoamiResponse,
+    SshChallengeResponse, SshKeyListResponse, SshKeyResponse, TokenExchangeResponse, WhoamiResponse,
 };
 use crate::server::core::api::v1::cache_config::{CacheConfig, CreateCacheRequest};
 use crate::server::core::api::v1::get_missing_paths::{
@@ -183,7 +183,8 @@ impl ApiClient {
         let endpoint = self.endpoint.join("api/v1/auth/ssh-keys")?;
         let res = self.client.get(endpoint).send().await?;
         if res.status().is_success() {
-            Ok(res.json().await?)
+            let list: SshKeyListResponse = res.json().await?;
+            Ok(list.ssh_keys)
         } else {
             Err(ApiError::try_from_response(res).await?.into())
         }

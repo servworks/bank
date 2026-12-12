@@ -4,6 +4,7 @@ use std::path::PathBuf;
 
 use anyhow::Result;
 use clap::{Parser, ValueEnum};
+use oath::observability::{LogFormat, resolve_log_format};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::task::spawn;
 use tokio_util::sync::CancellationToken;
@@ -113,9 +114,7 @@ fn run_shutdown_handler() -> CancellationToken {
 
 fn init_logging(tokio_console: bool) {
     let env_filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    let json_logs = env::var("BANK_LOG_FORMAT")
-        .ok()
-        .is_some_and(|v| v.trim().eq_ignore_ascii_case("json"));
+    let json_logs = resolve_log_format("BANK") == LogFormat::Json;
 
     let console_layer = if tokio_console {
         let (layer, server) = console_subscriber::ConsoleLayer::new();

@@ -76,6 +76,11 @@ pub struct SshKeyResponse {
     pub created_at: String,
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+pub struct SshKeyListResponse {
+    pub ssh_keys: Vec<SshKeyResponse>,
+}
+
 #[derive(Debug, Deserialize, Default)]
 pub struct ListSshKeysQuery {
     #[serde(default)]
@@ -101,12 +106,6 @@ pub struct SshVerifyRequest {
     pub challenge_id: String,
     pub public_key: String,
     pub signature: String,
-}
-
-#[derive(Debug, Serialize)]
-struct DeleteSshKeyResponse {
-    deleted: bool,
-    id: String,
 }
 
 async fn mint_and_record_token(
@@ -373,7 +372,7 @@ async fn list_ssh_keys(
     Extension(state): Extension<State>,
     Extension(req_state): Extension<RequestState>,
     Query(query): Query<ListSshKeysQuery>,
-) -> ServerResult<Json<Vec<SshKeyResponse>>> {
+) -> ServerResult<Json<SshKeyListResponse>> {
     let caller = req_state.auth.token().ok_or(ErrorKind::Unauthorized)?;
     let sub = caller.sub().ok_or(ErrorKind::Unauthorized)?;
 
@@ -404,14 +403,14 @@ async fn list_ssh_keys(
         })
         .collect();
 
-    Ok(Json(out))
+    Ok(Json(SshKeyListResponse { ssh_keys: out }))
 }
 
 async fn delete_ssh_key(
     Extension(state): Extension<State>,
     Extension(req_state): Extension<RequestState>,
     Path(id): Path<String>,
-) -> ServerResult<Json<DeleteSshKeyResponse>> {
+) -> ServerResult<StatusCode> {
     let caller = req_state.auth.token().ok_or(ErrorKind::Unauthorized)?;
     let sub = caller.sub().ok_or(ErrorKind::Unauthorized)?;
 
@@ -426,12 +425,12 @@ async fn delete_ssh_key(
         return Err(crate::server::access::Error::PermissionDenied.into());
     }
 
-    SshKeyEntity::delete_by_id(id.clone())
+    SshKeyEntity::delete_by_id(id)
         .exec(db)
         .await
         .map_err(ServerError::database_error)?;
 
-    Ok(Json(DeleteSshKeyResponse { deleted: true, id }))
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn ssh_challenge(
@@ -900,8 +899,8 @@ admin-group = "servworks_admins"
             .await
             .unwrap();
         assert_eq!(list_res.status(), StatusCode::OK);
-        let listed: Vec<SshKeyResponse> = list_res.json().await.unwrap();
-        assert_eq!(listed.len(), 1);
+        let listed: SshKeyListResponse = list_res.json().await.unwrap();
+        assert_eq!(listed.ssh_keys.len(), 1);
 
         let ch_res = client
             .post(format!("{base}/api/v1/auth/ssh/challenge"))
@@ -945,14 +944,14 @@ admin-group = "servworks_admins"
             .unwrap();
         assert_eq!(whoami_ssh.status(), StatusCode::OK);
 
-        // Delete SSH key and confirm it is gone.
+        // Delete SSH key and confirm it returns 204 No Content.
         let del_res = client
             .delete(format!("{base}/api/v1/auth/ssh-keys/{}", created_key.id))
             .header("Authorization", format!("Bearer {}", exchanged.token))
             .send()
             .await
             .unwrap();
-        assert_eq!(del_res.status(), StatusCode::OK);
+        assert_eq!(del_res.status(), StatusCode::NO_CONTENT);
     }
 
     #[tokio::test]

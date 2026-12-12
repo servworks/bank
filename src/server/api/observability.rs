@@ -26,6 +26,7 @@ const PROMETHEUS_CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8"
 pub(crate) fn get_router() -> Router {
     Router::new()
         .route("/healthz", get(healthz))
+        .route("/health", get(healthz))
         .route("/readyz", get(readyz))
         .route("/metrics", get(metrics))
 }
@@ -272,18 +273,20 @@ audience = "bank"
     async fn healthz_readyz_and_metrics_access_controls() {
         let (router, state, _dir, storage_dir) = build_obs_test_router().await;
 
-        // 1. GET /healthz returns 200 with service + version.
-        let resp = router
-            .clone()
-            .oneshot(make_req("/healthz", Ipv4Addr::new(203, 0, 113, 10)))
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::OK);
-        let body = resp.into_body().collect().await.unwrap().to_bytes();
-        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(json["status"], "ok");
-        assert_eq!(json["service"], "bank");
-        assert_eq!(json["version"], env!("CARGO_PKG_VERSION"));
+        // 1. GET /healthz and /health alias return 200 with service + version.
+        for path in ["/healthz", "/health"] {
+            let resp = router
+                .clone()
+                .oneshot(make_req(path, Ipv4Addr::new(203, 0, 113, 10)))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let body = resp.into_body().collect().await.unwrap().to_bytes();
+            let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(json["status"], "ok");
+            assert_eq!(json["service"], "bank");
+            assert_eq!(json["version"], env!("CARGO_PKG_VERSION"));
+        }
 
         // 2. GET /readyz returns 200 when DB & storage are healthy.
         let resp = router

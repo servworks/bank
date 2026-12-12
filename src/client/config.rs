@@ -356,12 +356,13 @@ mod tests {
 
         {
             let mut guard = cfg.as_mut();
-            let profile = ServerProfile::new(
+            let mut profile = ServerProfile::new(
                 Url::parse("http://bank.internal:8080/").unwrap(),
                 Some("secret-tok".to_string()),
                 true,
             )
             .unwrap();
+            profile.issuer = Some("https://auth.example.com/".to_string());
             guard.servers.insert(
                 "lan".parse().unwrap(),
                 ServerConfig::from_oath_profile(&profile),
@@ -384,10 +385,15 @@ mod tests {
             .get(&"lan".parse::<ServerName>().unwrap())
             .unwrap();
         assert!(lan.insecure_http);
+        assert_eq!(lan.issuer.as_deref(), Some("https://auth.example.com/"));
         assert_eq!(lan.token().unwrap().as_deref(), Some("secret-tok"));
 
         // Verify oath::client::ClientConfig can also directly read the saved file.
         let oath_reloaded = ClientConfig::load(&link).unwrap();
         assert!(oath_reloaded.servers["lan"].insecure_http);
+        assert_eq!(
+            oath_reloaded.servers["lan"].issuer.as_deref(),
+            Some("https://auth.example.com/")
+        );
     }
 }

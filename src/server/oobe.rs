@@ -90,25 +90,14 @@ pub async fn run_oobe() -> Result<()> {
         token.encode(&SignatureType::RS256(Box::new(key)), &None, &None)?
     };
 
-    eprintln!();
-    eprintln!("-----------------");
-    eprintln!("Welcome to Bank!");
-    eprintln!();
-    eprintln!("A simple setup using SQLite and local storage has been configured for you in:");
-    eprintln!();
-    eprintln!("    {}", config_path.to_str().unwrap());
-    eprintln!();
-    eprintln!("Run the following command to log into this server:");
-    eprintln!();
-    eprintln!("    bank login local http://localhost:8080 {root_token}");
-    eprintln!();
-    eprintln!("Documentations and guides:");
-    eprintln!();
-    eprintln!("    https://docs.bank.rs");
-    eprintln!();
-    eprintln!("Enjoy!");
-    eprintln!("-----------------");
-    eprintln!();
+    tracing::info!(
+        config_path = %config_path.display(),
+        "Generated initial Bank server configuration with SQLite and local storage"
+    );
+    tracing::info!(
+        "Run the following command to log into this server: bank login local http://localhost:8080 {root_token}"
+    );
+    tracing::info!("Documentation and guides: https://docs.bank.rs");
 
     Ok(())
 }
