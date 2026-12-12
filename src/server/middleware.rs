@@ -86,3 +86,14 @@ pub(crate) async fn set_visibility_header(
 
     Ok(response)
 }
+
+/// Records HTTP response status counters for `/metrics`.
+pub(crate) async fn record_metrics(
+    Extension(state): Extension<State>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let response = next.run(req).await;
+    state.metrics.record_status(response.status().as_u16());
+    response
+}

@@ -204,4 +204,18 @@ impl StorageBackend for LocalBackend {
     async fn make_db_reference(&self, name: String) -> ServerResult<RemoteFile> {
         Ok(RemoteFile::Local(LocalRemoteFile { name }))
     }
+
+    async fn health_check(&self) -> ServerResult<()> {
+        let meta = fs::metadata(&self.config.path)
+            .await
+            .map_err(ServerError::storage_error)?;
+        if !meta.is_dir() {
+            return Err(ErrorKind::StorageError(anyhow::anyhow!(
+                "local storage path {} is not a directory",
+                self.config.path.display()
+            ))
+            .into());
+        }
+        Ok(())
+    }
 }

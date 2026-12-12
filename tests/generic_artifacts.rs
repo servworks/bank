@@ -2376,3 +2376,86 @@ async fn oci_round2_digest_strictness_zstd_reject_index_protection_session_and_r
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn multi_segment_lfs_and_releases_e2e() -> Result<()> {
+    let b = spawn_bank().await?;
+    let payload = b"multi-segment-artifact-bytes".to_vec();
+    let oid = hex::encode(Sha256::digest(&payload));
+
+    let up: Value = b
+        .client
+        .post(format!(
+            "{}/public/lfs/alice/team/sub/app/objects/batch",
+            b.base_url
+        ))
+        .bearer_auth(&b.public_rw_token)
+        .json(&json!({
+            "operation": "upload",
+            "objects": [{ "oid": oid, "size": payload.len() }]
+        }))
+        .send()
+        .await?
+        .json()
+        .await?;
+    let up_href = up["objects"][0]["actions"]["upload"]["href"]
+        .as_str()
+        .unwrap();
+    assert_eq!(
+        b.client
+            .put(up_href)
+            .bearer_auth(&b.public_rw_token)
+            .body(payload.clone())
+            .send()
+            .await?
+            .status(),
+        StatusCode::OK
+    );
+
+    let dl: Value = b
+        .client
+        .post(format!(
+            "{}/public/lfs/alice/team/sub/app/objects/batch",
+            b.base_url
+        ))
+        .json(&json!({
+            "operation": "download",
+            "objects": [{ "oid": oid, "size": payload.len() }]
+        }))
+        .send()
+        .await?
+        .json()
+        .await?;
+    let dl_href = dl["objects"][0]["actions"]["download"]["href"]
+        .as_str()
+        .unwrap();
+    let got = b.client.get(dl_href).send().await?.bytes().await?;
+    assert_eq!(got.as_ref(), payload.as_slice());
+
+    assert_eq!(
+        b.client
+            .put(format!(
+                "{}/public/releases/alice/team/sub/app/v2.0.0/bin.tar.zst",
+                b.base_url
+            ))
+            .bearer_auth(&b.public_rw_token)
+            .body(payload.clone())
+            .send()
+            .await?
+            .status(),
+        StatusCode::CREATED
+    );
+    let got_rel = b
+        .client
+        .get(format!(
+            "{}/public/releases/alice/team/sub/app/v2.0.0/bin.tar.zst",
+            b.base_url
+        ))
+        .send()
+        .await?
+        .bytes()
+        .await?;
+    assert_eq!(got_rel.as_ref(), payload.as_slice());
+
+    Ok(())
+}

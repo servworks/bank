@@ -74,6 +74,9 @@ pub(crate) trait StorageBackend: Send + Sync + std::fmt::Debug {
 
     /// Creates a database reference for a file.
     async fn make_db_reference(&self, name: String) -> ServerResult<RemoteFile>;
+
+    /// Performs a lightweight readiness check against the storage backend.
+    async fn health_check(&self) -> ServerResult<()>;
 }
 
 /// Reference to an HTTP link from which the file can be downloaded.

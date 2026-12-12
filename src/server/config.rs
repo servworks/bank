@@ -11,9 +11,12 @@ use async_compression::Level as CompressionLevel;
 use axum::http::HeaderName;
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use indexmap::IndexMap;
-use oath::config::{LoadedProxyAuth, ProxyAuthConfig, parse_ip_or_cidr};
+use oath::config::{
+    LoadedProxyAuth, ProxyAuthConfig, load_secret_file, parse_ip_or_cidr, resolve_credential_path,
+};
 use serde::{Deserialize, de};
 use xdg::BaseDirectories;
+use zeroize::Zeroizing;
 
 use crate::server::access::{
     CachePermission, HS256Key, RS256KeyPair, RS256PublicKey, SignatureType, TokenKeySet,
@@ -108,20 +111,47 @@ pub struct AuthConfig {
 }
 
 /// Unified `[auth.token]` block.
-#[derive(Clone, Default, Deserialize, derive_more::Debug)]
+#[derive(Clone, Deserialize, derive_more::Debug)]
 #[serde(deny_unknown_fields)]
 pub struct AuthTokenConfig {
-    #[serde(rename = "hs512-secret-file", alias = "hs512_secret_file")]
+    #[serde(rename = "hs512-secret-file", alias = "hs512_secret_file", default)]
     pub hs512_secret_file: Option<PathBuf>,
 
-    #[serde(rename = "mldsa65-secret-file", alias = "mldsa65_secret_file")]
+    #[serde(rename = "mldsa65-secret-file", alias = "mldsa65_secret_file", default)]
     pub mldsa65_secret_file: Option<PathBuf>,
 
-    #[serde(rename = "mldsa65-pubkey-file", alias = "mldsa65_pubkey_file")]
+    #[serde(rename = "mldsa65-pubkey-file", alias = "mldsa65_pubkey_file", default)]
     pub mldsa65_pubkey_file: Option<PathBuf>,
 
-    #[serde(rename = "hs256-secret-file", alias = "hs256_secret_file")]
+    #[serde(rename = "hs256-secret-file", alias = "hs256_secret_file", default)]
     pub hs256_secret_file: Option<PathBuf>,
+
+    #[serde(rename = "jwks-url", alias = "jwks_url", default)]
+    pub jwks_url: Option<String>,
+
+    #[serde(
+        rename = "jwks-refresh-secs",
+        alias = "jwks_refresh_secs",
+        default = "default_jwks_refresh_secs"
+    )]
+    pub jwks_refresh_secs: u64,
+
+    #[serde(rename = "revocations-url", alias = "revocations_url", default)]
+    pub revocations_url: Option<String>,
+
+    #[serde(
+        rename = "revocations-refresh-secs",
+        alias = "revocations_refresh_secs",
+        default = "default_revocations_refresh_secs"
+    )]
+    pub revocations_refresh_secs: u64,
+
+    #[serde(
+        rename = "revocation-webhook-secret-file",
+        alias = "revocation_webhook_secret_file",
+        default
+    )]
+    pub revocation_webhook_secret_file: Option<PathBuf>,
 
     #[serde(default)]
     pub issuer: Option<String>,
@@ -138,6 +168,34 @@ pub struct AuthTokenConfig {
         default
     )]
     pub require_registered_jti: bool,
+}
+
+impl Default for AuthTokenConfig {
+    fn default() -> Self {
+        Self {
+            hs512_secret_file: None,
+            mldsa65_secret_file: None,
+            mldsa65_pubkey_file: None,
+            hs256_secret_file: None,
+            jwks_url: None,
+            jwks_refresh_secs: default_jwks_refresh_secs(),
+            revocations_url: None,
+            revocations_refresh_secs: default_revocations_refresh_secs(),
+            revocation_webhook_secret_file: None,
+            issuer: None,
+            audience: None,
+            audiences: None,
+            require_registered_jti: false,
+        }
+    }
+}
+
+fn default_jwks_refresh_secs() -> u64 {
+    300
+}
+
+fn default_revocations_refresh_secs() -> u64 {
+    60
 }
 
 /// Validates a `trusted-proxies` IP or CIDR entry using `oath::config::parse_ip_or_cidr`,
@@ -193,6 +251,12 @@ pub struct ResolvedAuth {
     pub issuer: Option<String>,
     pub audiences: Option<HashSet<String>>,
     pub require_registered_jti: bool,
+    pub jwks_url: Option<String>,
+    pub jwks_refresh_secs: u64,
+    pub revocations_url: Option<String>,
+    pub revocations_refresh_secs: u64,
+    #[debug(skip)]
+    pub revocation_webhook_secret: Option<Zeroizing<String>>,
     pub proxy: Option<ResolvedProxyAuth>,
 }
 
@@ -409,21 +473,46 @@ impl Config {
         let mut issuer: Option<String> = None;
         let mut audiences: HashSet<String> = HashSet::new();
         let mut require_registered_jti = false;
+        let mut jwks_url: Option<String> = None;
+        let mut jwks_refresh_secs = default_jwks_refresh_secs();
+        let mut revocations_url: Option<String> = None;
+        let mut revocations_refresh_secs = default_revocations_refresh_secs();
+        let mut revocation_webhook_secret: Option<Zeroizing<String>> = None;
 
         if let Some(token_cfg) = &self.auth.token {
             if let Some(path) = &token_cfg.hs512_secret_file {
-                hs512 = Some(pq::load_hmac_key_file(path, 64)?);
+                let resolved = resolve_credential_path(path);
+                hs512 = Some(pq::load_hmac_key_file(&resolved, 64)?);
             }
             if let Some(path) = &token_cfg.mldsa65_secret_file {
-                mldsa65_sk = Some(pq::load_mldsa65_secret_file(path)?);
+                let resolved = resolve_credential_path(path);
+                mldsa65_sk = Some(pq::load_mldsa65_secret_file(&resolved)?);
             }
             if let Some(path) = &token_cfg.mldsa65_pubkey_file {
-                mldsa65_pk = Some(pq::load_mldsa65_pubkey_file(path)?);
+                let resolved = resolve_credential_path(path);
+                mldsa65_pk = Some(pq::load_mldsa65_pubkey_file(&resolved)?);
             }
             if let Some(path) = &token_cfg.hs256_secret_file {
-                let raw = pq::load_hmac_key_file(path, 32)?;
+                let resolved = resolve_credential_path(path);
+                let raw = pq::load_hmac_key_file(&resolved, 32)?;
                 hs256_signer = Some(HS256Key::from_bytes(&raw));
                 hs256 = Some(raw);
+            }
+            if let Some(url) = &token_cfg.jwks_url
+                && !url.trim().is_empty()
+            {
+                jwks_url = Some(url.trim().to_owned());
+            }
+            jwks_refresh_secs = token_cfg.jwks_refresh_secs.max(15);
+            if let Some(url) = &token_cfg.revocations_url
+                && !url.trim().is_empty()
+            {
+                revocations_url = Some(url.trim().to_owned());
+            }
+            revocations_refresh_secs = token_cfg.revocations_refresh_secs.max(10);
+            if let Some(path) = &token_cfg.revocation_webhook_secret_file {
+                revocation_webhook_secret =
+                    Some(load_secret_file(path, "revocation-webhook-secret-file")?);
             }
             if let Some(iss) = &token_cfg.issuer {
                 issuer = Some(iss.clone());
@@ -530,13 +619,17 @@ impl Config {
             None
         };
 
-        if !keys.has_any_verifier() && proxy.is_none() {
+        if !keys.has_any_verifier() && jwks_url.is_none() && proxy.is_none() {
             bail!(
                 "No authentication keys configured. Set [auth.token] \
-                 (hs512-secret-file / mldsa65-secret-file / mldsa65-pubkey-file), \
+                 (hs512-secret-file / mldsa65-secret-file / mldsa65-pubkey-file / jwks-url), \
                  [jwt.signing], or one of {ENV_TOKEN_RS256_PUBKEY_BASE64}, \
                  {ENV_TOKEN_RS256_SECRET_BASE64}, {ENV_TOKEN_HS256_SECRET_BASE64}."
             );
+        }
+
+        if let StorageConfig::S3(s3_cfg) = &self.storage {
+            s3_cfg.validate()?;
         }
 
         if self.chunking.nar_size_threshold > 0 {
@@ -564,6 +657,11 @@ impl Config {
                 Some(audiences)
             },
             require_registered_jti,
+            jwks_url,
+            jwks_refresh_secs,
+            revocations_url,
+            revocations_refresh_secs,
+            revocation_webhook_secret,
             proxy,
         };
 

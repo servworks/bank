@@ -18,8 +18,8 @@ pub mod token;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use axum::{
@@ -43,11 +43,76 @@ use access::ssh_auth::EphemeralAuthStore;
 use config::{Config, StorageConfig};
 use database::migration::{Migrator, MigratorTrait};
 use error::{ErrorKind, ServerError, ServerResult};
-use middleware::{init_request_state, restrict_host, set_visibility_header};
+use middleware::{init_request_state, record_metrics, restrict_host, set_visibility_header};
 use storage::{LocalBackend, S3Backend, StorageBackendImpl};
 
 type State = Arc<StateInner>;
 type RequestState = Arc<RequestStateInner>;
+
+/// Lightweight in-memory Prometheus metrics counters.
+#[derive(Debug)]
+pub struct ServerMetrics {
+    started_at: Instant,
+    http_2xx: AtomicU64,
+    http_3xx: AtomicU64,
+    http_4xx: AtomicU64,
+    http_5xx: AtomicU64,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct MetricsSnapshot {
+    pub uptime_secs: f64,
+    pub http_2xx: u64,
+    pub http_3xx: u64,
+    pub http_4xx: u64,
+    pub http_5xx: u64,
+}
+
+impl Default for ServerMetrics {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ServerMetrics {
+    pub fn new() -> Self {
+        Self {
+            started_at: Instant::now(),
+            http_2xx: AtomicU64::new(0),
+            http_3xx: AtomicU64::new(0),
+            http_4xx: AtomicU64::new(0),
+            http_5xx: AtomicU64::new(0),
+        }
+    }
+
+    pub fn record_status(&self, status: u16) {
+        match status {
+            200..=299 => {
+                self.http_2xx.fetch_add(1, Ordering::Relaxed);
+            }
+            300..=399 => {
+                self.http_3xx.fetch_add(1, Ordering::Relaxed);
+            }
+            400..=499 => {
+                self.http_4xx.fetch_add(1, Ordering::Relaxed);
+            }
+            500..=599 => {
+                self.http_5xx.fetch_add(1, Ordering::Relaxed);
+            }
+            _ => {}
+        }
+    }
+
+    pub fn snapshot(&self) -> MetricsSnapshot {
+        MetricsSnapshot {
+            uptime_secs: self.started_at.elapsed().as_secs_f64(),
+            http_2xx: self.http_2xx.load(Ordering::Relaxed),
+            http_3xx: self.http_3xx.load(Ordering::Relaxed),
+            http_4xx: self.http_4xx.load(Ordering::Relaxed),
+            http_5xx: self.http_5xx.load(Ordering::Relaxed),
+        }
+    }
+}
 
 /// Global server state.
 #[derive(Debug)]
@@ -63,6 +128,9 @@ pub struct StateInner {
 
     /// Ephemeral single-use codes and challenges for CLI login and SSH auth.
     ephemeral_auth: EphemeralAuthStore,
+
+    /// Server metrics counters.
+    metrics: ServerMetrics,
 }
 
 /// Request state.
@@ -97,6 +165,7 @@ impl StateInner {
             database: OnceCell::new(),
             storage: OnceCell::new(),
             ephemeral_auth: EphemeralAuthStore::new(),
+            metrics: ServerMetrics::new(),
         })
     }
 
@@ -161,6 +230,55 @@ impl StateInner {
             time::sleep(Duration::from_secs(60)).await;
         }
     }
+
+    /// Spawns background JWKS refresh and revocation polling tasks when configured.
+    pub fn spawn_auth_background_tasks(self: &Arc<Self>) -> Vec<tokio::task::JoinHandle<()>> {
+        let mut handles = Vec::new();
+        let resolved = &self.config.resolved_auth;
+
+        if let Some(jwks_url) = resolved.jwks_url.clone() {
+            let interval = Duration::from_secs(resolved.jwks_refresh_secs);
+            tracing::info!(%jwks_url, refresh_secs = interval.as_secs(), "Spawning PQ JWKS refresher");
+            handles.push(resolved.keys.oath.spawn_jwks_refresher(jwks_url, interval));
+        }
+
+        if let Some(revocations_url) = resolved.revocations_url.clone() {
+            let interval = Duration::from_secs(resolved.revocations_refresh_secs);
+            tracing::info!(
+                %revocations_url,
+                refresh_secs = interval.as_secs(),
+                "Spawning revocation feed poller"
+            );
+            let state = Arc::clone(self);
+            let cfg = oath::revocation::RevocationPollerConfig {
+                url: revocations_url,
+                bearer_token: None,
+                interval,
+            };
+            handles.push(oath::revocation::spawn_revocation_poller(
+                cfg,
+                move |entries| {
+                    let state = Arc::clone(&state);
+                    async move {
+                        let db = state.database().await.map_err(|e| anyhow::anyhow!("{e}"))?;
+                        for entry in entries {
+                            api::v1::auth::upsert_revocation_tombstone(
+                                db,
+                                &entry.jti,
+                                Some(entry.subject.as_str()),
+                                Some(entry.expires_at),
+                            )
+                            .await
+                            .map_err(|e| anyhow::anyhow!("{e}"))?;
+                        }
+                        Ok(())
+                    }
+                },
+            ));
+        }
+
+        handles
+    }
 }
 
 impl RequestStateInner {
@@ -224,6 +342,7 @@ pub async fn build_router(config: Config) -> (Router, State) {
         .layer(axum::middleware::from_fn(set_visibility_header))
         .layer(axum::middleware::from_fn(init_request_state))
         .layer(axum::middleware::from_fn(restrict_host))
+        .layer(axum::middleware::from_fn(record_metrics))
         .layer(Extension(state.clone()))
         .layer(TraceLayer::new_for_http())
         .layer(CatchPanicLayer::new());
@@ -236,7 +355,7 @@ pub async fn run_api_server(
     config: Config,
     shutdown: CancellationToken,
 ) -> Result<()> {
-    eprintln!("Starting API server...");
+    tracing::info!("Starting API server...");
 
     let (rest, state) = build_router(config).await;
 
@@ -246,7 +365,7 @@ pub async fn run_api_server(
         state.config.listen.to_owned()
     };
 
-    eprintln!("Listening on {:?}...", listen);
+    tracing::info!(%listen, "Listening for HTTP requests");
 
     let listener = TcpListener::bind(&listen).await?;
 
@@ -255,20 +374,19 @@ pub async fn run_api_server(
         rest.into_make_service_with_connect_info::<SocketAddr>(),
     );
 
-    let heartbeat_handle = if state.config.database.heartbeat {
+    let mut bg_handles = state.spawn_auth_background_tasks();
+    if state.config.database.heartbeat {
         let state_clone = state.clone();
-        Some(tokio::spawn(async move {
+        bg_handles.push(tokio::spawn(async move {
             let _ = state_clone.run_db_heartbeat().await;
-        }))
-    } else {
-        None
-    };
+        }));
+    }
 
     let server_result = server
         .with_graceful_shutdown(shutdown.cancelled_owned())
         .await;
 
-    if let Some(handle) = heartbeat_handle {
+    for handle in bg_handles {
         handle.abort();
         let _ = handle.await;
     }
@@ -280,7 +398,7 @@ pub async fn run_api_server(
 
 /// Runs database migrations.
 pub async fn run_migrations(config: Config) -> Result<()> {
-    eprintln!("Running migrations...");
+    tracing::info!("Running database migrations...");
 
     let state = StateInner::new(config).await;
     let db = state.database().await?;

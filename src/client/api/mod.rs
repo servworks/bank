@@ -81,8 +81,9 @@ pub struct StructuredApiError {
 
 impl ApiClient {
     pub fn from_server_config(config: ServerConfig) -> Result<Self> {
+        let validated = validate_server_url(&config.endpoint, config.insecure_http)?;
         let token = config.token()?;
-        Self::from_endpoint(&config.endpoint, token.as_deref())
+        Self::from_endpoint(validated.as_str(), token.as_deref())
     }
 
     pub fn from_endpoint(endpoint: &str, token: Option<&str>) -> Result<Self> {

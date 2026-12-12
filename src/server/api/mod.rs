@@ -4,6 +4,7 @@ pub(crate) mod artifacts;
 mod binary_cache;
 mod blobs;
 mod lfs;
+mod observability;
 mod oci;
 mod pins;
 pub(crate) mod v1;
@@ -17,6 +18,7 @@ async fn placeholder() -> Html<&'static str> {
 pub(crate) fn get_router() -> Router {
     Router::new()
         .route("/", get(placeholder))
+        .merge(observability::get_router())
         .merge(binary_cache::get_router())
         .merge(artifacts::get_router())
         .merge(blobs::get_router())

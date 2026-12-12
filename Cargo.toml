@@ -17,6 +17,7 @@ async-compression = { version = "0.4.25", features = ["tokio", "xz", "zstd", "br
 async-stream = { version = "0.3.6", optional = true }
 async-trait = "0.1.88"
 aws-config = "1.8.1"
+aws-credential-types = "1.2"
 aws-sdk-s3 = "1.135.0"
 axum = "0.8.9"
 axum-macros = "0.5.1"
@@ -49,7 +50,7 @@ jwt-simple = "0.11.9"
 lazy_static = "1.5.0"
 nix-base32 = "0.2.0"
 notify = { version = "8.1.0", default-features = false, features = ["macos_fsevent"] }
-oath = { git = "https://github.com/servworks/gate.git", tag = "v0.2.0", features = ["full"] }
+oath = { path = "../gate/oath", features = ["full"] }
 pin-project = "1.1.10"
 rand = "0.10"
 regex = "1.11.1"
@@ -73,9 +74,11 @@ tracing-subscriber = { version = "0.3.19", features = ["json"] }
 uuid = { version = "1.17.0", features = ["v4"] }
 wildmatch = "2.4.0"
 xdg = "3.0.0"
+zeroize = "1"
 
 [dev-dependencies]
 ssh-key = { version = "0.6", features = ["crypto", "ed25519", "ecdsa", "rsa", "alloc"] }
+tower = { version = "0.5", features = ["util"] }
 
 [build-dependencies]
 cc = "1.2.29"

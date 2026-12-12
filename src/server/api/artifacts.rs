@@ -41,21 +41,12 @@ pub fn get_router() -> Router {
         )
         .route("/{cache}/artifacts", get(list_artifacts))
         .route("/{cache}/artifacts/meta/{*path}", get(get_artifact_meta))
-        .route("/{cache}/releases/{owner}/{repo}", get(list_repo_releases))
         .route(
-            "/{cache}/releases/{owner}/{repo}/-/refs/{channel}",
-            put(put_release_ref).get(get_release_ref),
-        )
-        .route(
-            "/{cache}/releases/{owner}/{repo}/{tag}",
-            get(list_tag_releases),
-        )
-        .route(
-            "/{cache}/releases/{owner}/{repo}/{tag}/{filename}",
-            put(put_release_asset)
-                .get(get_release_asset)
-                .head(get_release_asset)
-                .delete(delete_release_asset),
+            "/{cache}/releases/{*rest}",
+            get(handle_releases_get)
+                .head(handle_releases_get)
+                .put(handle_releases_put)
+                .delete(handle_releases_delete),
         )
         .route("/_api/v1/artifacts/{cache}/commit", post(commit_artifact))
 }
@@ -216,6 +207,26 @@ fn escape_like_prefix(prefix: &str) -> String {
     out
 }
 
+fn validate_repo_segments(parts: &[&str]) -> ServerResult<String> {
+    if parts.len() < 2 {
+        return Err(ErrorKind::RequestError(anyhow!(
+            "repository path must contain at least owner/repo"
+        ))
+        .into());
+    }
+    for seg in parts {
+        validate_segment(seg, "repo segment")?;
+        if *seg == "-" {
+            return Err(
+                ErrorKind::RequestError(anyhow!("repository path segment cannot be '-'")).into(),
+            );
+        }
+    }
+    let slug = parts.join("/");
+    validate_metadata_field(&slug, MAX_METADATA_FIELD_BYTES, "repo")?;
+    Ok(slug)
+}
+
 fn validate_release_kind_and_path(params: &UpsertArtifactParams) -> ServerResult<()> {
     if params.kind == "release" {
         if !params.immutable {
@@ -224,18 +235,18 @@ fn validate_release_kind_and_path(params: &UpsertArtifactParams) -> ServerResult
             );
         }
         let parts: Vec<&str> = params.path.split('/').collect();
-        if parts.len() != 5 || parts[0] != "releases" {
+        if parts.len() < 5 || parts[0] != "releases" {
             return Err(ErrorKind::RequestError(anyhow!(
-                "release artifact path must match releases/{{owner}}/{{repo}}/{{tag}}/{{filename}}"
+                "release artifact path must match releases/{{owner}}[/...]/{{repo}}/{{tag}}/{{filename}}"
             ))
             .into());
         }
-        let (owner, repo, tag, filename) = (parts[1], parts[2], parts[3], parts[4]);
-        validate_segment(owner, "owner")?;
-        validate_segment(repo, "repo")?;
+        let n = parts.len();
+        let expected_repo = validate_repo_segments(&parts[1..n - 2])?;
+        let tag = parts[n - 2];
+        let filename = parts[n - 1];
         validate_segment(tag, "tag")?;
         validate_segment(filename, "filename")?;
-        let expected_repo = format!("{owner}/{repo}");
         if params.repo.as_deref() != Some(expected_repo.as_str()) {
             return Err(ErrorKind::RequestError(anyhow!(
                 "release artifact repo must match path ({expected_repo})"
@@ -555,8 +566,6 @@ async fn put_file(
 struct DownloadQuery {
     #[serde(default)]
     direct: Option<bool>,
-    #[serde(default)]
-    redirect: Option<bool>,
 }
 
 async fn serve_artifact_by_path(
@@ -833,18 +842,315 @@ async fn get_artifact_meta(
     )))
 }
 
+#[derive(Debug, Deserialize)]
+struct ReleaseGetQuery {
+    #[serde(default)]
+    direct: Option<bool>,
+    #[serde(default)]
+    redirect: Option<bool>,
+    #[serde(default)]
+    format: Option<String>,
+}
+
+async fn handle_releases_put(
+    Extension(state): Extension<State>,
+    Extension(req_state): Extension<RequestState>,
+    Path((cache_name, raw_rest)): Path<(CacheName, String)>,
+    Query(query): Query<UploadQuery>,
+    headers: HeaderMap,
+    body: Body,
+) -> ServerResult<Response> {
+    let rest = raw_rest.trim_start_matches('/');
+    if let Some((repo_raw, channel)) = rest.rsplit_once("/-/refs/") {
+        if channel.contains('/') {
+            return Err(ErrorKind::NotFound.into());
+        }
+        let repo_parts: Vec<&str> = repo_raw.split('/').collect();
+        let repo_slug = validate_repo_segments(&repo_parts)?;
+        let bytes = axum::body::to_bytes(body, 64 * 1024)
+            .await
+            .map_err(|e| ErrorKind::RequestError(anyhow!("failed reading ref payload: {e}")))?;
+        let payload: RefPayload = serde_json::from_slice(&bytes)
+            .map_err(|e| ErrorKind::RequestError(anyhow!("invalid ref payload JSON: {e}")))?;
+        return put_release_ref(state, req_state, cache_name, repo_slug, channel, payload)
+            .await
+            .map(IntoResponse::into_response);
+    }
+
+    let parts: Vec<&str> = rest.split('/').collect();
+    if parts.len() < 4 {
+        return Err(ErrorKind::NotFound.into());
+    }
+    let n = parts.len();
+    let repo_slug = validate_repo_segments(&parts[..n - 2])?;
+    let tag = parts[n - 2].to_owned();
+    let filename = parts[n - 1].to_owned();
+    put_release_asset(
+        state, req_state, cache_name, repo_slug, tag, filename, query, headers, body,
+    )
+    .await
+    .map(IntoResponse::into_response)
+}
+
+async fn handle_releases_delete(
+    Extension(state): Extension<State>,
+    Extension(req_state): Extension<RequestState>,
+    Path((cache_name, raw_rest)): Path<(CacheName, String)>,
+) -> ServerResult<StatusCode> {
+    let rest = raw_rest.trim_start_matches('/');
+    let parts: Vec<&str> = rest.split('/').collect();
+    if parts.len() < 4 {
+        return Err(ErrorKind::NotFound.into());
+    }
+    let n = parts.len();
+    let repo_slug = validate_repo_segments(&parts[..n - 2])?;
+    let tag = parts[n - 2].to_owned();
+    let filename = parts[n - 1].to_owned();
+    delete_release_asset(state, req_state, cache_name, repo_slug, tag, filename).await
+}
+
+async fn handle_releases_get(
+    Extension(state): Extension<State>,
+    Extension(req_state): Extension<RequestState>,
+    Path((cache_name, raw_rest)): Path<(CacheName, String)>,
+    Query(query): Query<ReleaseGetQuery>,
+    method: Method,
+    headers: HeaderMap,
+) -> ServerResult<Response> {
+    let rest = raw_rest.trim_start_matches('/');
+    if let Some((repo_raw, channel)) = rest.rsplit_once("/-/refs/") {
+        if method == Method::HEAD || channel.contains('/') {
+            return Err(ErrorKind::NotFound.into());
+        }
+        let repo_parts: Vec<&str> = repo_raw.split('/').collect();
+        let repo_slug = validate_repo_segments(&repo_parts)?;
+        return get_release_ref(state, req_state, cache_name, repo_slug, channel)
+            .await
+            .map(IntoResponse::into_response);
+    }
+
+    let parts: Vec<&str> = rest.split('/').collect();
+    if parts.len() < 2 {
+        return Err(ErrorKind::NotFound.into());
+    }
+    let n = parts.len();
+
+    if method == Method::HEAD {
+        if n < 4 {
+            return Err(ErrorKind::NotFound.into());
+        }
+        let repo_slug = validate_repo_segments(&parts[..n - 2])?;
+        let tag = parts[n - 2];
+        let filename = parts[n - 1];
+        validate_segment(tag, "tag")?;
+        validate_segment(filename, "filename")?;
+        let db = state.database().await?;
+        let cache = req_state
+            .auth
+            .auth_cache(db, &cache_name, |cache, permission| {
+                permission.require_pull()?;
+                Ok(cache)
+            })
+            .await?;
+        req_state.set_public_cache(cache.is_public);
+        let resolved_tag = resolve_release_tag(db, cache.id, &repo_slug, tag).await?;
+        return serve_release_asset_for_cache(
+            &state,
+            &req_state,
+            &cache,
+            &repo_slug,
+            tag,
+            &resolved_tag,
+            filename,
+            &query,
+            &method,
+            &headers,
+        )
+        .await;
+    }
+
+    if n == 2 {
+        let repo_slug = validate_repo_segments(&parts)?;
+        let db = state.database().await?;
+        let cache = req_state
+            .auth
+            .auth_cache(db, &cache_name, |cache, permission| {
+                permission.require_pull()?;
+                Ok(cache)
+            })
+            .await?;
+        req_state.set_public_cache(cache.is_public);
+        return list_repo_releases_for_cache(&state, &req_state, &cache, &repo_slug)
+            .await
+            .map(IntoResponse::into_response);
+    }
+
+    // Disambiguate nested multi-segment release paths after authenticating pull access.
+    for seg in &parts {
+        validate_segment(seg, "release path segment")?;
+    }
+    let db = state.database().await?;
+    let cache = req_state
+        .auth
+        .auth_cache(db, &cache_name, |cache, permission| {
+            permission.require_pull()?;
+            Ok(cache)
+        })
+        .await?;
+    req_state.set_public_cache(cache.is_public);
+
+    // 1. Check if the path resolves to an existing release asset: {repo}/{tag}/{filename}.
+    if n >= 4
+        && query.format.is_none()
+        && let Ok(cand_repo) = validate_repo_segments(&parts[..n - 2])
+    {
+        let cand_tag = parts[n - 2];
+        let cand_file = parts[n - 1];
+        let resolved_tag = resolve_release_tag(db, cache.id, &cand_repo, cand_tag).await?;
+        let cand_path = format!("releases/{cand_repo}/{resolved_tag}/{cand_file}");
+        let exists = Artifact::find()
+            .filter(artifact::Column::CacheId.eq(cache.id))
+            .filter(artifact::Column::Path.eq(&cand_path))
+            .one(db)
+            .await
+            .map_err(ServerError::database_error)?
+            .is_some();
+        if exists {
+            return serve_release_asset_for_cache(
+                &state,
+                &req_state,
+                &cache,
+                &cand_repo,
+                cand_tag,
+                &resolved_tag,
+                cand_file,
+                &query,
+                &method,
+                &headers,
+            )
+            .await;
+        }
+    }
+
+    // 2. Check if the path resolves to a tag or channel listing: {repo}/{tag}.
+    if let Ok(cand_repo) = validate_repo_segments(&parts[..n - 1]) {
+        let cand_tag = parts[n - 1];
+        let has_tag = query.format.is_some()
+            || has_release_tag_or_ref(db, cache.id, &cand_repo, cand_tag).await?;
+        if has_tag {
+            return list_tag_releases_for_cache(
+                &state,
+                &req_state,
+                &cache,
+                &cand_repo,
+                cand_tag,
+                query.format.as_deref(),
+            )
+            .await;
+        }
+    }
+
+    // 3. Check if the full path is a nested repository listing: {owner}/{folder/...}/{repo}.
+    if query.format.is_none()
+        && let Ok(cand_repo) = validate_repo_segments(&parts)
+        && has_repo_releases_or_refs(db, cache.id, &cand_repo).await?
+    {
+        return list_repo_releases_for_cache(&state, &req_state, &cache, &cand_repo)
+            .await
+            .map(IntoResponse::into_response);
+    }
+
+    // Fallback preserves legacy 2-segment behavior when empty or missing.
+    if n == 3 {
+        let cand_repo = validate_repo_segments(&parts[..2])?;
+        let cand_tag = parts[2];
+        return list_tag_releases_for_cache(
+            &state,
+            &req_state,
+            &cache,
+            &cand_repo,
+            cand_tag,
+            query.format.as_deref(),
+        )
+        .await;
+    }
+
+    Err(ErrorKind::NoSuchArtifact.into())
+}
+
+async fn has_release_tag_or_ref(
+    db: &DatabaseConnection,
+    cache_id: i64,
+    repo_slug: &str,
+    tag_or_channel: &str,
+) -> ServerResult<bool> {
+    let has_artifact = Artifact::find()
+        .filter(artifact::Column::CacheId.eq(cache_id))
+        .filter(artifact::Column::Kind.eq("release"))
+        .filter(artifact::Column::Repo.eq(repo_slug))
+        .filter(artifact::Column::GitRef.eq(tag_or_channel))
+        .one(db)
+        .await
+        .map_err(ServerError::database_error)?
+        .is_some();
+    if has_artifact {
+        return Ok(true);
+    }
+    let ref_name = format!("releases/{repo_slug}/{tag_or_channel}");
+    let has_ref = ArtifactRef::find()
+        .filter(artifact_ref::Column::CacheId.eq(cache_id))
+        .filter(artifact_ref::Column::Name.eq(&ref_name))
+        .one(db)
+        .await
+        .map_err(ServerError::database_error)?
+        .is_some();
+    Ok(has_ref)
+}
+
+async fn has_repo_releases_or_refs(
+    db: &DatabaseConnection,
+    cache_id: i64,
+    repo_slug: &str,
+) -> ServerResult<bool> {
+    let has_artifact = Artifact::find()
+        .filter(artifact::Column::CacheId.eq(cache_id))
+        .filter(artifact::Column::Kind.eq("release"))
+        .filter(artifact::Column::Repo.eq(repo_slug))
+        .one(db)
+        .await
+        .map_err(ServerError::database_error)?
+        .is_some();
+    if has_artifact {
+        return Ok(true);
+    }
+    let ref_prefix = format!("releases/{repo_slug}/");
+    let escaped = escape_like_prefix(&ref_prefix);
+    let refs = {
+        use sea_orm::ExprTrait as _;
+        ArtifactRef::find()
+            .filter(artifact_ref::Column::CacheId.eq(cache_id))
+            .filter(Expr::col(artifact_ref::Column::Name).like(LikeExpr::new(escaped).escape('\\')))
+            .all(db)
+            .await
+            .map_err(ServerError::database_error)?
+    };
+    Ok(refs.into_iter().any(|r| {
+        r.name
+            .strip_prefix(&ref_prefix)
+            .is_some_and(|ch| !ch.contains('/'))
+    }))
+}
+
 async fn resolve_release_tag(
     db: &DatabaseConnection,
     cache_id: i64,
-    owner: &str,
-    repo: &str,
+    repo_slug: &str,
     tag_or_channel: &str,
 ) -> ServerResult<String> {
-    let repo_slug = format!("{owner}/{repo}");
     let existing_release = Artifact::find()
         .filter(artifact::Column::CacheId.eq(cache_id))
         .filter(artifact::Column::Kind.eq("release"))
-        .filter(artifact::Column::Repo.eq(&repo_slug))
+        .filter(artifact::Column::Repo.eq(repo_slug))
         .filter(artifact::Column::GitRef.eq(tag_or_channel))
         .one(db)
         .await
@@ -853,7 +1159,7 @@ async fn resolve_release_tag(
         return Ok(tag_or_channel.to_owned());
     }
 
-    let ref_name = format!("releases/{owner}/{repo}/{tag_or_channel}");
+    let ref_name = format!("releases/{repo_slug}/{tag_or_channel}");
     if let Some(r) = ArtifactRef::find()
         .filter(artifact_ref::Column::CacheId.eq(cache_id))
         .filter(artifact_ref::Column::Name.eq(&ref_name))
@@ -902,22 +1208,18 @@ fn to_release_asset(resp: ArtifactResponse, tag: &str, filename: &str) -> Releas
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn put_release_asset(
-    Extension(state): Extension<State>,
-    Extension(req_state): Extension<RequestState>,
-    Path((cache_name, owner, repo, tag, filename)): Path<(
-        CacheName,
-        String,
-        String,
-        String,
-        String,
-    )>,
-    Query(query): Query<UploadQuery>,
+    state: State,
+    req_state: RequestState,
+    cache_name: CacheName,
+    repo_slug: String,
+    tag: String,
+    filename: String,
+    query: UploadQuery,
     headers: HeaderMap,
     body: Body,
 ) -> ServerResult<(StatusCode, Json<ReleaseAssetResponse>)> {
-    validate_segment(&owner, "owner")?;
-    validate_segment(&repo, "repo")?;
     validate_segment(&tag, "tag")?;
     validate_segment(&filename, "filename")?;
 
@@ -931,7 +1233,7 @@ async fn put_release_asset(
         .await?;
     req_state.set_public_cache(cache.is_public);
 
-    let ref_name = format!("releases/{owner}/{repo}/{tag}");
+    let ref_name = format!("releases/{repo_slug}/{tag}");
     let existing_ref = ArtifactRef::find()
         .filter(artifact_ref::Column::CacheId.eq(cache.id))
         .filter(artifact_ref::Column::Name.eq(&ref_name))
@@ -940,12 +1242,12 @@ async fn put_release_asset(
         .map_err(ServerError::database_error)?;
     if existing_ref.is_some() {
         return Err(ErrorKind::Conflict(format!(
-            "release tag {tag:?} collides with an existing channel ref for {owner}/{repo}"
+            "release tag {tag:?} collides with an existing channel ref for {repo_slug}"
         ))
         .into());
     }
 
-    let path = format!("releases/{owner}/{repo}/{tag}/{filename}");
+    let path = format!("releases/{repo_slug}/{tag}/{filename}");
     let content_type = header_str(&headers, "content-type")
         .unwrap_or("application/octet-stream")
         .to_owned();
@@ -996,7 +1298,7 @@ async fn put_release_asset(
             kind: "release".to_owned(),
             path,
             content_type,
-            repo: Some(format!("{owner}/{repo}")),
+            repo: Some(repo_slug),
             git_ref: Some(tag.clone()),
             platform,
             metadata_json,
@@ -1021,44 +1323,26 @@ async fn put_release_asset(
     ))
 }
 
-async fn get_release_asset(
-    Extension(state): Extension<State>,
-    Extension(req_state): Extension<RequestState>,
-    Path((cache_name, owner, repo, tag, filename)): Path<(
-        CacheName,
-        String,
-        String,
-        String,
-        String,
-    )>,
-    Query(query): Query<DownloadQuery>,
-    method: Method,
-    headers: HeaderMap,
+#[allow(clippy::too_many_arguments)]
+async fn serve_release_asset_for_cache(
+    state: &State,
+    req_state: &RequestState,
+    cache: &CacheModel,
+    repo_slug: &str,
+    tag: &str,
+    resolved_tag: &str,
+    filename: &str,
+    query: &ReleaseGetQuery,
+    method: &Method,
+    headers: &HeaderMap,
 ) -> ServerResult<Response> {
-    validate_segment(&owner, "owner")?;
-    validate_segment(&repo, "repo")?;
-    validate_segment(&tag, "tag")?;
-    validate_segment(&filename, "filename")?;
-
-    let db = state.database().await?;
-    let cache = req_state
-        .auth
-        .auth_cache(db, &cache_name, |cache, permission| {
-            permission.require_pull()?;
-            Ok(cache)
-        })
-        .await?;
-    req_state.set_public_cache(cache.is_public);
-
-    let resolved_tag = resolve_release_tag(db, cache.id, &owner, &repo, &tag).await?;
     if resolved_tag != tag && query.redirect.unwrap_or(false) {
         let loc = format!(
-            "/{}/releases/{}/{}/{}/{}",
+            "/{}/releases/{}/{}/{}",
             percent_encode_path_segment(&cache.name),
-            percent_encode_path_segment(&owner),
-            percent_encode_path_segment(&repo),
-            percent_encode_path_segment(&resolved_tag),
-            percent_encode_path_segment(&filename),
+            encode_path_segments(repo_slug),
+            percent_encode_path_segment(resolved_tag),
+            percent_encode_path_segment(filename),
         );
         let hv = HeaderValue::from_str(&loc).map_err(ServerError::request_error)?;
         let mut resp = StatusCode::TEMPORARY_REDIRECT.into_response();
@@ -1066,32 +1350,27 @@ async fn get_release_asset(
         return Ok(resp);
     }
 
-    let path = format!("releases/{owner}/{repo}/{resolved_tag}/{filename}");
+    let path = format!("releases/{repo_slug}/{resolved_tag}/{filename}");
     serve_artifact_by_path(
-        &state,
-        &req_state,
-        &cache,
+        state,
+        req_state,
+        cache,
         &path,
-        &method,
-        &headers,
+        method,
+        headers,
         !query.direct.unwrap_or(false),
     )
     .await
 }
 
 async fn delete_release_asset(
-    Extension(state): Extension<State>,
-    Extension(req_state): Extension<RequestState>,
-    Path((cache_name, owner, repo, tag, filename)): Path<(
-        CacheName,
-        String,
-        String,
-        String,
-        String,
-    )>,
+    state: State,
+    req_state: RequestState,
+    cache_name: CacheName,
+    repo_slug: String,
+    tag: String,
+    filename: String,
 ) -> ServerResult<StatusCode> {
-    validate_segment(&owner, "owner")?;
-    validate_segment(&repo, "repo")?;
     validate_segment(&tag, "tag")?;
     validate_segment(&filename, "filename")?;
 
@@ -1105,7 +1384,7 @@ async fn delete_release_asset(
         .await?;
     req_state.set_public_cache(cache.is_public);
 
-    let ref_name = format!("releases/{owner}/{repo}/{tag}");
+    let ref_name = format!("releases/{repo_slug}/{tag}");
     let existing_ref = ArtifactRef::find()
         .filter(artifact_ref::Column::CacheId.eq(cache.id))
         .filter(artifact_ref::Column::Name.eq(&ref_name))
@@ -1114,12 +1393,12 @@ async fn delete_release_asset(
         .map_err(ServerError::database_error)?;
     if existing_ref.is_some() {
         return Err(ErrorKind::Conflict(format!(
-            "release tag {tag:?} collides with an existing channel ref for {owner}/{repo}"
+            "release tag {tag:?} collides with an existing channel ref for {repo_slug}"
         ))
         .into());
     }
 
-    let path = format!("releases/{owner}/{repo}/{tag}/{filename}");
+    let path = format!("releases/{repo_slug}/{tag}/{filename}");
     let res = Artifact::delete_many()
         .filter(artifact::Column::CacheId.eq(cache.id))
         .filter(artifact::Column::Path.eq(&path))
@@ -1132,29 +1411,17 @@ async fn delete_release_asset(
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn list_repo_releases(
-    Extension(state): Extension<State>,
-    Extension(req_state): Extension<RequestState>,
-    Path((cache_name, owner, repo)): Path<(CacheName, String, String)>,
+async fn list_repo_releases_for_cache(
+    state: &State,
+    req_state: &RequestState,
+    cache: &CacheModel,
+    repo_slug: &str,
 ) -> ServerResult<Json<Value>> {
-    validate_segment(&owner, "owner")?;
-    validate_segment(&repo, "repo")?;
-
     let db = state.database().await?;
-    let cache = req_state
-        .auth
-        .auth_cache(db, &cache_name, |cache, permission| {
-            permission.require_pull()?;
-            Ok(cache)
-        })
-        .await?;
-    req_state.set_public_cache(cache.is_public);
-
-    let repo_slug = format!("{owner}/{repo}");
     let rows = Artifact::find()
         .filter(artifact::Column::CacheId.eq(cache.id))
         .filter(artifact::Column::Kind.eq("release"))
-        .filter(artifact::Column::Repo.eq(&repo_slug))
+        .filter(artifact::Column::Repo.eq(repo_slug))
         .order_by_desc(artifact::Column::CreatedAt)
         .all(db)
         .await
@@ -1171,7 +1438,7 @@ async fn list_repo_releases(
             .await
             .map_err(ServerError::database_error)?
         {
-            let base = build_response(&req_state, &cache.name, &row, &blob, None);
+            let base = build_response(req_state, &cache.name, &row, &blob, None);
             releases
                 .entry(tag.clone())
                 .or_default()
@@ -1179,7 +1446,7 @@ async fn list_repo_releases(
         }
     }
 
-    let ref_prefix = format!("releases/{owner}/{repo}/");
+    let ref_prefix = format!("releases/{repo_slug}/");
     let escaped_ref_prefix = escape_like_prefix(&ref_prefix);
     let refs: BTreeMap<String, String> = {
         use sea_orm::ExprTrait as _;
@@ -1197,6 +1464,7 @@ async fn list_repo_releases(
     .filter_map(|r| {
         r.name
             .strip_prefix(&ref_prefix)
+            .filter(|ch| !ch.contains('/'))
             .map(|ch| (ch.to_owned(), r.target))
     })
     .collect();
@@ -1208,38 +1476,20 @@ async fn list_repo_releases(
     })))
 }
 
-#[derive(Debug, Deserialize)]
-struct ReleaseListQuery {
-    #[serde(default)]
-    format: Option<String>,
-}
-
-async fn list_tag_releases(
-    Extension(state): Extension<State>,
-    Extension(req_state): Extension<RequestState>,
-    Path((cache_name, owner, repo, tag)): Path<(CacheName, String, String, String)>,
-    Query(query): Query<ReleaseListQuery>,
+async fn list_tag_releases_for_cache(
+    state: &State,
+    req_state: &RequestState,
+    cache: &CacheModel,
+    repo_slug: &str,
+    tag: &str,
+    format: Option<&str>,
 ) -> ServerResult<Response> {
-    validate_segment(&owner, "owner")?;
-    validate_segment(&repo, "repo")?;
-    validate_segment(&tag, "tag")?;
-
     let db = state.database().await?;
-    let cache = req_state
-        .auth
-        .auth_cache(db, &cache_name, |cache, permission| {
-            permission.require_pull()?;
-            Ok(cache)
-        })
-        .await?;
-    req_state.set_public_cache(cache.is_public);
-
-    let resolved_tag = resolve_release_tag(db, cache.id, &owner, &repo, &tag).await?;
-    let repo_slug = format!("{owner}/{repo}");
+    let resolved_tag = resolve_release_tag(db, cache.id, repo_slug, tag).await?;
     let rows = Artifact::find()
         .filter(artifact::Column::CacheId.eq(cache.id))
         .filter(artifact::Column::Kind.eq("release"))
-        .filter(artifact::Column::Repo.eq(&repo_slug))
+        .filter(artifact::Column::Repo.eq(repo_slug))
         .filter(artifact::Column::GitRef.eq(&resolved_tag))
         .order_by_asc(artifact::Column::Path)
         .all(db)
@@ -1254,12 +1504,12 @@ async fn list_tag_releases(
             .await
             .map_err(ServerError::database_error)?
         {
-            let base = build_response(&req_state, &cache.name, &row, &blob, None);
+            let base = build_response(req_state, &cache.name, &row, &blob, None);
             assets.push(to_release_asset(base, &resolved_tag, &filename));
         }
     }
 
-    match query.format.as_deref() {
+    match format {
         Some("sha256sums") => {
             let mut text = String::new();
             for a in &assets {
@@ -1289,14 +1539,14 @@ struct RefPayload {
 }
 
 async fn put_release_ref(
-    Extension(state): Extension<State>,
-    Extension(req_state): Extension<RequestState>,
-    Path((cache_name, owner, repo, channel)): Path<(CacheName, String, String, String)>,
-    Json(payload): Json<RefPayload>,
+    state: State,
+    req_state: RequestState,
+    cache_name: CacheName,
+    repo_slug: String,
+    channel: &str,
+    payload: RefPayload,
 ) -> ServerResult<Json<Value>> {
-    validate_segment(&owner, "owner")?;
-    validate_segment(&repo, "repo")?;
-    validate_segment(&channel, "channel")?;
+    validate_segment(channel, "channel")?;
     validate_segment(&payload.target, "target")?;
 
     let db = state.database().await?;
@@ -1309,12 +1559,11 @@ async fn put_release_ref(
         .await?;
     req_state.set_public_cache(cache.is_public);
 
-    let repo_slug = format!("{owner}/{repo}");
     let existing_release = Artifact::find()
         .filter(artifact::Column::CacheId.eq(cache.id))
         .filter(artifact::Column::Kind.eq("release"))
         .filter(artifact::Column::Repo.eq(&repo_slug))
-        .filter(artifact::Column::GitRef.eq(&channel))
+        .filter(artifact::Column::GitRef.eq(channel))
         .one(db)
         .await
         .map_err(ServerError::database_error)?;
@@ -1325,7 +1574,7 @@ async fn put_release_ref(
         .into());
     }
 
-    let ref_name = format!("releases/{owner}/{repo}/{channel}");
+    let ref_name = format!("releases/{repo_slug}/{channel}");
     let now = Utc::now();
     let updated_by = req_state.auth.username().map(str::to_owned);
 
@@ -1351,7 +1600,7 @@ async fn put_release_ref(
     .map_err(ServerError::database_error)?;
 
     Ok(Json(json!({
-        "repo": format!("{owner}/{repo}"),
+        "repo": repo_slug,
         "channel": channel,
         "target": payload.target,
         "updated_at": now.to_rfc3339(),
@@ -1359,13 +1608,13 @@ async fn put_release_ref(
 }
 
 async fn get_release_ref(
-    Extension(state): Extension<State>,
-    Extension(req_state): Extension<RequestState>,
-    Path((cache_name, owner, repo, channel)): Path<(CacheName, String, String, String)>,
+    state: State,
+    req_state: RequestState,
+    cache_name: CacheName,
+    repo_slug: String,
+    channel: &str,
 ) -> ServerResult<Json<Value>> {
-    validate_segment(&owner, "owner")?;
-    validate_segment(&repo, "repo")?;
-    validate_segment(&channel, "channel")?;
+    validate_segment(channel, "channel")?;
 
     let db = state.database().await?;
     let cache = req_state
@@ -1377,7 +1626,7 @@ async fn get_release_ref(
         .await?;
     req_state.set_public_cache(cache.is_public);
 
-    let ref_name = format!("releases/{owner}/{repo}/{channel}");
+    let ref_name = format!("releases/{repo_slug}/{channel}");
     let row = ArtifactRef::find()
         .filter(artifact_ref::Column::CacheId.eq(cache.id))
         .filter(artifact_ref::Column::Name.eq(&ref_name))
@@ -1387,7 +1636,7 @@ async fn get_release_ref(
         .ok_or(ErrorKind::NoSuchArtifact)?;
 
     Ok(Json(json!({
-        "repo": format!("{owner}/{repo}"),
+        "repo": repo_slug,
         "channel": channel,
         "target": row.target,
         "updated_at": row.updated_at.to_rfc3339(),

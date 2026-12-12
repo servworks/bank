@@ -86,10 +86,10 @@ fn run_shutdown_handler() -> CancellationToken {
 
         tokio::select! {
             _ = sigterm.recv() => {
-                eprintln!("Received SIGTERM, exiting gracefully...");
+                tracing::info!("Received SIGTERM, exiting gracefully...");
             }
             _ = sigint.recv() => {
-                eprintln!("Received SIGINT, exiting gracefully...");
+                tracing::info!("Received SIGINT, exiting gracefully...");
             }
             _ = shutdown.cancelled() => {
                 return;
@@ -112,9 +112,10 @@ fn run_shutdown_handler() -> CancellationToken {
 }
 
 fn init_logging(tokio_console: bool) {
-    let env_filter = EnvFilter::from_default_env();
-    let fmt_layer = tracing_subscriber::fmt::layer().with_filter(env_filter);
-    let error_layer = ErrorLayer::default();
+    let env_filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    let json_logs = env::var("BANK_LOG_FORMAT")
+        .ok()
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("json"));
 
     let console_layer = if tokio_console {
         let (layer, server) = console_subscriber::ConsoleLayer::new();
@@ -124,15 +125,27 @@ fn init_logging(tokio_console: bool) {
         None
     };
 
-    tracing_subscriber::registry()
-        .with(fmt_layer)
-        .with(error_layer)
-        .with(console_layer)
-        .init();
+    if json_logs {
+        let fmt_layer = tracing_subscriber::fmt::layer()
+            .json()
+            .with_filter(env_filter);
+        tracing_subscriber::registry()
+            .with(fmt_layer)
+            .with(ErrorLayer::default())
+            .with(console_layer)
+            .init();
+    } else {
+        let fmt_layer = tracing_subscriber::fmt::layer().with_filter(env_filter);
+        tracing_subscriber::registry()
+            .with(fmt_layer)
+            .with(ErrorLayer::default())
+            .with(console_layer)
+            .init();
+    }
 }
 
 fn dump_version() {
     if env::var("BANK_DUMP_VERSION").is_ok() {
-        eprintln!("bank {}", env!("CARGO_PKG_VERSION"));
+        tracing::info!(version = env!("CARGO_PKG_VERSION"), "bank");
     }
 }

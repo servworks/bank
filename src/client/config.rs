@@ -2,28 +2,24 @@
 
 use std::collections::HashMap;
 use std::env;
-use std::fs::{self, Permissions, read_to_string};
-use std::io::Write;
+use std::fs::{self, read_to_string};
 use std::ops::{Deref, DerefMut};
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow};
-use oath::client::ClientApp;
+use oath::client::{ClientApp, ClientConfig, ServerProfile, is_loopback_host, validate_server_url};
+use reqwest::Url;
 use serde::{Deserialize, Serialize};
-use tempfile::NamedTempFile;
 
 use crate::client::cache::{CacheName, CacheRef, ServerName};
 
 pub const BANK_APP: ClientApp = ClientApp::new("bank", "BANK");
-const DIR_MODE: u32 = 0o700;
-const FILE_MODE: u32 = 0o600;
 
 pub const ENV_CONFIG: &str = "BANK_CONFIG";
 pub const ENV_URL: &str = "BANK_URL";
 pub const ENV_TOKEN: &str = "BANK_TOKEN";
 
-/// Configuration loader with atomic `0600` persistence.
+/// Configuration loader backed by `oath::client::ClientConfig` atomic `0600` persistence.
 #[derive(Debug)]
 pub struct Config {
     data: ConfigData,
@@ -41,6 +37,10 @@ pub struct ConfigData {
     pub servers: HashMap<ServerName, ServerConfig>,
 }
 
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
 /// Configuration of a single server.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ServerConfig {
@@ -48,10 +48,53 @@ pub struct ServerConfig {
     pub endpoint: String,
     #[serde(flatten)]
     pub token: Option<ServerTokenConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issuer: Option<String>,
+    #[serde(default, alias = "insecure-http", skip_serializing_if = "is_false")]
+    pub insecure_http: bool,
 }
 
 impl ServerConfig {
+    pub fn from_oath_profile(profile: &ServerProfile) -> Self {
+        let token = if let Some(ref tok) = profile.token {
+            Some(ServerTokenConfig::Raw { token: tok.clone() })
+        } else {
+            profile
+                .token_file
+                .as_ref()
+                .map(|p| ServerTokenConfig::File {
+                    token_file: p.to_string_lossy().into_owned(),
+                })
+        };
+        Self {
+            endpoint: profile.url.to_string(),
+            token,
+            issuer: profile.issuer.clone(),
+            insecure_http: profile.insecure_http,
+        }
+    }
+
+    pub fn to_oath_profile(&self) -> Result<ServerProfile> {
+        let url = Url::parse(&self.endpoint)
+            .with_context(|| format!("invalid server URL {:?}", self.endpoint))?;
+        let (token, token_file) = match &self.token {
+            Some(ServerTokenConfig::Raw { token }) => (Some(token.clone()), None),
+            Some(ServerTokenConfig::File { token_file }) => (None, Some(PathBuf::from(token_file))),
+            None => (None, None),
+        };
+        Ok(ServerProfile {
+            url,
+            token,
+            token_file,
+            issuer: self.issuer.clone(),
+            insecure_http: self.insecure_http,
+        })
+    }
+
     pub fn token(&self) -> Result<Option<String>> {
+        if let Ok(profile) = self.to_oath_profile() {
+            return profile.resolved_token();
+        }
         self.token.as_ref().map(|token| token.get()).transpose()
     }
 }
@@ -107,36 +150,24 @@ impl Config {
         ConfigWriteGuard(self)
     }
 
-    /// Atomically persists the configuration with `0600` permissions in a `0700` directory,
-    /// preserving symlink targets.
+    /// Atomically persists the configuration with `0600` permissions via `oath::client::ClientConfig`,
+    /// preserving symlinks and `insecure_http`.
     pub fn save(&self) -> Result<()> {
         if let Some(path) = &self.path {
-            let serialized = toml::to_string(&self.data)?;
-            let target = resolve_symlink_target(path)?;
-
-            if let Some(parent) = target.parent()
-                && !parent.as_os_str().is_empty()
-            {
-                if !parent.exists() {
-                    fs::create_dir_all(parent)?;
-                }
-                let _ = fs::set_permissions(parent, Permissions::from_mode(DIR_MODE));
+            let mut oath_cfg = ClientConfig {
+                default_server: self
+                    .data
+                    .default_server
+                    .as_ref()
+                    .map(|n| n.as_str().to_owned()),
+                servers: Default::default(),
+            };
+            for (name, server) in &self.data.servers {
+                let profile = server.to_oath_profile()?;
+                oath_cfg.servers.insert(name.as_str().to_owned(), profile);
             }
-
-            let parent_dir = target
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or_else(|| Path::new("."));
-
-            let mut tmp = NamedTempFile::new_in(parent_dir)?;
-            tmp.as_file()
-                .set_permissions(Permissions::from_mode(FILE_MODE))?;
-            tmp.write_all(serialized.as_bytes())?;
-            tmp.as_file().sync_all()?;
-            tmp.persist(&target)
-                .map_err(|e| anyhow!("Failed to persist config to {:?}: {}", target, e.error))?;
-
-            tracing::debug!("Saved modified configuration to {:?}", target);
+            oath_cfg.save(path)?;
+            tracing::debug!("Saved modified configuration to {:?}", path);
         }
 
         Ok(())
@@ -153,10 +184,15 @@ impl Config {
         if server_override.is_none()
             && let Some(url) = env_url
         {
+            let parsed = Url::parse(&url).with_context(|| format!("parsing {ENV_URL} {url:?}"))?;
+            let insecure = is_loopback_host(parsed.host_str());
+            validate_server_url(&parsed, insecure)?;
             let name = ServerName::new_unchecked_env();
             let cfg = ServerConfig {
                 endpoint: url,
                 token: env_token.map(|token| ServerTokenConfig::Raw { token }),
+                issuer: None,
+                insecure_http: insecure,
             };
             return Ok((name, cfg));
         }
@@ -291,30 +327,13 @@ fn resolve_config_path(explicit: Option<&Path>) -> Result<PathBuf> {
     BANK_APP.default_config_path()
 }
 
-fn resolve_symlink_target(path: &Path) -> Result<PathBuf> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_symlink() => {
-            if let Ok(canon) = fs::canonicalize(path) {
-                return Ok(canon);
-            }
-            let link = fs::read_link(path)?;
-            if link.is_absolute() {
-                Ok(link)
-            } else {
-                Ok(path.parent().unwrap_or_else(|| Path::new(".")).join(link))
-            }
-        }
-        _ => Ok(path.to_path_buf()),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::symlink;
+    use std::os::unix::fs::{PermissionsExt, symlink};
 
     #[test]
-    fn parses_snake_and_kebab_case_and_saves_atomically_preserving_symlink() {
+    fn parses_snake_and_kebab_case_and_saves_atomically_preserving_symlink_and_insecure_http() {
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("real-config.toml");
         let link = dir.path().join("config.toml");
@@ -337,14 +356,15 @@ mod tests {
 
         {
             let mut guard = cfg.as_mut();
+            let profile = ServerProfile::new(
+                Url::parse("http://bank.internal:8080/").unwrap(),
+                Some("secret-tok".to_string()),
+                true,
+            )
+            .unwrap();
             guard.servers.insert(
-                "local".parse().unwrap(),
-                ServerConfig {
-                    endpoint: "http://127.0.0.1:8080/".to_string(),
-                    token: Some(ServerTokenConfig::Raw {
-                        token: "secret-tok".to_string(),
-                    }),
-                },
+                "lan".parse().unwrap(),
+                ServerConfig::from_oath_profile(&profile),
             );
         }
 
@@ -359,6 +379,15 @@ mod tests {
         assert_eq!(mode, 0o600);
 
         let reloaded = Config::load_from(Some(&link)).unwrap();
-        assert!(reloaded.servers.contains_key(&"local".parse().unwrap()));
+        let lan = reloaded
+            .servers
+            .get(&"lan".parse::<ServerName>().unwrap())
+            .unwrap();
+        assert!(lan.insecure_http);
+        assert_eq!(lan.token().unwrap().as_deref(), Some("secret-tok"));
+
+        // Verify oath::client::ClientConfig can also directly read the saved file.
+        let oath_reloaded = ClientConfig::load(&link).unwrap();
+        assert!(oath_reloaded.servers["lan"].insecure_http);
     }
 }

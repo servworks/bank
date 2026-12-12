@@ -3,7 +3,7 @@
 use anyhow::anyhow;
 use axum::{
     Json, Router,
-    body::Body,
+    body::{Body, Bytes},
     extract::{Extension, Path, Query},
     http::{
         HeaderMap, StatusCode,
@@ -14,9 +14,14 @@ use axum::{
 };
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use indexmap::IndexMap;
+use oath::token::{
+    REVOCATION_SIGNATURE_HEADER, RevocationWebhookPayload, verify_revocation_webhook,
+};
 use sea_orm::ActiveValue::Set;
+use sea_orm::sea_query::OnConflict;
 use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder};
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::server::access::http::AuthMethod;
@@ -36,6 +41,8 @@ pub use oath::token::{TokenExchangeResponse, WhoamiResponse};
 
 const DEFAULT_LOGIN_TOKEN_DAYS: i64 = 30;
 const SERVICE_NAME: &str = "bank";
+const MAX_REVOCATION_BODY_BYTES: usize = 64 * 1024;
+const MAX_JTI_LEN: usize = 256;
 
 #[derive(Debug, Deserialize)]
 pub struct CliLoginQuery {
@@ -493,6 +500,96 @@ async fn ssh_verify(
     Ok(Json(resp))
 }
 
+/// Upserts a revoked JTI tombstone into the token ledger.
+pub async fn upsert_revocation_tombstone(
+    db: &DatabaseConnection,
+    jti: &str,
+    subject: Option<&str>,
+    expires_at: Option<i64>,
+) -> ServerResult<()> {
+    let exp_dt = expires_at.and_then(|ts| DateTime::from_timestamp(ts, 0));
+    let sub = subject
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("external");
+
+    TokenEntity::insert(token::ActiveModel {
+        jti: Set(jti.to_owned()),
+        name: Set("revoked-external".to_owned()),
+        subject: Set(sub.to_owned()),
+        expires_at: Set(exp_dt),
+        revoked: Set(true),
+        created_at: Set(Utc::now()),
+    })
+    .on_conflict(
+        OnConflict::column(token::Column::Jti)
+            .update_column(token::Column::Revoked)
+            .to_owned(),
+    )
+    .exec_without_returning(db)
+    .await
+    .map_err(ServerError::database_error)?;
+
+    Ok(())
+}
+
+async fn receive_revocation(
+    Extension(state): Extension<State>,
+    Extension(req_state): Extension<RequestState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ServerResult<(StatusCode, Json<Value>)> {
+    if body.len() > MAX_REVOCATION_BODY_BYTES {
+        return Err(ErrorKind::PayloadTooLarge(format!(
+            "revocation payload exceeds {MAX_REVOCATION_BODY_BYTES} bytes"
+        ))
+        .into());
+    }
+
+    let sig_ok = state
+        .config
+        .resolved_auth
+        .revocation_webhook_secret
+        .as_ref()
+        .zip(
+            headers
+                .get(REVOCATION_SIGNATURE_HEADER)
+                .and_then(|v| v.to_str().ok()),
+        )
+        .is_some_and(|(secret, sig)| verify_revocation_webhook(secret.as_bytes(), &body, sig));
+
+    let admin_jwt_ok =
+        req_state.auth.auth_method() == Some(AuthMethod::Jwt) && req_state.auth.is_admin();
+
+    if !sig_ok && !admin_jwt_ok {
+        if req_state.auth.token().is_some() {
+            return Err(crate::server::access::Error::PermissionDenied.into());
+        }
+        return Err(ErrorKind::Unauthorized.into());
+    }
+
+    let payload: RevocationWebhookPayload = serde_json::from_slice(&body)
+        .map_err(|e| ErrorKind::RequestError(anyhow!("invalid revocation payload: {e}")))?;
+
+    let jti = payload.jti.trim();
+    if jti.is_empty() || jti.len() > MAX_JTI_LEN || jti.chars().any(char::is_control) {
+        return Err(ErrorKind::RequestError(anyhow!("invalid jti in revocation payload")).into());
+    }
+
+    if !payload.revoked {
+        return Ok((
+            StatusCode::OK,
+            Json(json!({ "jti": jti, "revoked": false })),
+        ));
+    }
+
+    let db = state.database().await?;
+    upsert_revocation_tombstone(db, jti, payload.subject.as_deref(), payload.expires_at).await?;
+    tracing::info!(jti, "Recorded JWT revocation tombstone");
+
+    Ok((StatusCode::OK, Json(json!({ "jti": jti, "revoked": true }))))
+}
+
 pub(crate) fn get_router() -> Router {
     Router::new()
         .route("/api/v1/auth/whoami", get(whoami))
@@ -505,6 +602,7 @@ pub(crate) fn get_router() -> Router {
         .route("/api/v1/auth/ssh-keys/{id}", delete(delete_ssh_key))
         .route("/api/v1/auth/ssh/challenge", post(ssh_challenge))
         .route("/api/v1/auth/ssh/verify", post(ssh_verify))
+        .route("/api/v1/internal/revocations", post(receive_revocation))
 }
 
 #[cfg(test)]
@@ -540,10 +638,12 @@ mod tests {
         let hs_path = dir.path().join("hs512");
         let ml_sk_path = dir.path().join("mldsa65");
         let proxy_secret_path = dir.path().join("proxy-secret");
+        let webhook_secret_path = dir.path().join("revocation-webhook-secret");
 
         std::fs::write(&hs_path, hex::decode(GOLDEN_HS512_KEY_HEX).unwrap()).unwrap();
         std::fs::write(&ml_sk_path, hex::decode(GOLDEN_MLDSA65_SEED_HEX).unwrap()).unwrap();
         std::fs::write(&proxy_secret_path, "proxy-shared-secret\n").unwrap();
+        std::fs::write(&webhook_secret_path, "webhook-hmac-secret\n").unwrap();
 
         let cfg_toml = format!(
             r#"
@@ -563,6 +663,7 @@ max-size = 262144
 [auth.token]
 hs512-secret-file = "{}"
 mldsa65-secret-file = "{}"
+revocation-webhook-secret-file = "{}"
 issuer = "https://auth.servworks.dev/"
 audience = "bank"
 require-registered-jti = false
@@ -577,6 +678,7 @@ admin-group = "servworks_admins"
             storage_dir.display(),
             hs_path.display(),
             ml_sk_path.display(),
+            webhook_secret_path.display(),
             proxy_secret_path.display(),
         );
 
@@ -961,5 +1063,237 @@ admin-group = "servworks_admins"
             ex_res.expires_at,
             short_tok.expires_at_unix()
         );
+    }
+
+    #[tokio::test]
+    async fn internal_revocations_signed_webhook_and_admin_jwt_revoke_tokens() {
+        let (base, _dir, state) = spawn_test_server().await;
+        let client = reqwest::Client::builder()
+            .redirect(Policy::none())
+            .build()
+            .unwrap();
+
+        let resolved = &state.config.resolved_auth;
+        let exp = Utc::now() + ChronoDuration::seconds(600);
+
+        let user_tok = Token::new("alice".to_string(), &exp);
+        let user_jti = user_tok.jti().unwrap().to_owned();
+        let (user_jwt, _) = resolved
+            .keys
+            .sign(
+                &user_tok,
+                None,
+                resolved.issuer.as_deref(),
+                resolved.audiences.as_ref(),
+            )
+            .unwrap();
+
+        let mut admin_tok = Token::new("root".to_string(), &exp);
+        admin_tok.set_admin(true);
+        let (admin_jwt, _) = resolved
+            .keys
+            .sign(
+                &admin_tok,
+                None,
+                resolved.issuer.as_deref(),
+                resolved.audiences.as_ref(),
+            )
+            .unwrap();
+
+        let user2_tok = Token::new("dave".to_string(), &exp);
+        let user2_jti = user2_tok.jti().unwrap().to_owned();
+        let (user2_jwt, _) = resolved
+            .keys
+            .sign(
+                &user2_tok,
+                None,
+                resolved.issuer.as_deref(),
+                resolved.audiences.as_ref(),
+            )
+            .unwrap();
+
+        // Both user JWTs work before revocation.
+        let r = client
+            .get(format!("{base}/api/v1/auth/whoami"))
+            .header("Authorization", format!("Bearer {user_jwt}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+
+        let payload_bytes = serde_json::to_vec(&serde_json::json!({
+            "jti": user_jti,
+            "subject": "alice",
+            "expires_at": exp.timestamp(),
+            "revoked": true
+        }))
+        .unwrap();
+
+        // Unsigned request -> 401.
+        let r = client
+            .post(format!("{base}/api/v1/internal/revocations"))
+            .header("Content-Type", "application/json")
+            .body(payload_bytes.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+
+        // Bad HMAC signature -> 401.
+        let r = client
+            .post(format!("{base}/api/v1/internal/revocations"))
+            .header("Content-Type", "application/json")
+            .header(REVOCATION_SIGNATURE_HEADER, "sha256=0000")
+            .body(payload_bytes.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+
+        // Non-admin Bearer JWT -> 403.
+        let r = client
+            .post(format!("{base}/api/v1/internal/revocations"))
+            .header("Content-Type", "application/json")
+            .header("Authorization", format!("Bearer {user_jwt}"))
+            .body(payload_bytes.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::FORBIDDEN);
+
+        // Properly signed HMAC webhook revokes user_jwt immediately.
+        let sig =
+            oath::token::sign_revocation_webhook(b"webhook-hmac-secret", &payload_bytes).unwrap();
+        let r = client
+            .post(format!("{base}/api/v1/internal/revocations"))
+            .header("Content-Type", "application/json")
+            .header(REVOCATION_SIGNATURE_HEADER, sig)
+            .body(payload_bytes)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+
+        let r = client
+            .get(format!("{base}/api/v1/auth/whoami"))
+            .header("Authorization", format!("Bearer {user_jwt}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+
+        // Admin Bearer JWT can also revoke user2_jwt.
+        let r = client
+            .post(format!("{base}/api/v1/internal/revocations"))
+            .header("Authorization", format!("Bearer {admin_jwt}"))
+            .json(&serde_json::json!({
+                "jti": user2_jti,
+                "subject": "dave",
+                "revoked": true
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+
+        let r = client
+            .get(format!("{base}/api/v1/auth/whoami"))
+            .header("Authorization", format!("Bearer {user2_jwt}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn dynamic_jwks_refresher_verifies_mldsa65_without_static_pubkey() {
+        let (seed_b64, _pk_b64) = pq::keygen_mldsa65();
+        let sk = pq::parse_mldsa65_secret_bytes(seed_b64.as_bytes()).unwrap();
+        let issuer_verifier = oath::token::TokenVerifier::from_materials(
+            None,
+            Some(sk),
+            None,
+            None,
+            Some("https://issuer.test/".into()),
+            Some("bank".into()),
+        )
+        .unwrap();
+        let jwks_doc = issuer_verifier.pq_jwks();
+        let jwks_json = serde_json::to_string(&jwks_doc).unwrap();
+
+        let jwks_router = Router::new().route(
+            "/.well-known/servworks-pq-jwks.json",
+            get(move || {
+                let body = jwks_json.clone();
+                async move {
+                    (
+                        [(axum::http::header::CONTENT_TYPE, "application/json")],
+                        body,
+                    )
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let jwks_addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, jwks_router).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_toml = format!(
+            r#"
+[database]
+url = "sqlite::memory:"
+[storage]
+type = "local"
+path = "{}"
+[chunking]
+nar-size-threshold = 65536
+min-size = 16384
+avg-size = 65536
+max-size = 262144
+[auth.token]
+jwks-url = "http://{jwks_addr}/.well-known/servworks-pq-jwks.json"
+jwks-refresh-secs = 30
+issuer = "https://issuer.test/"
+audience = "bank"
+"#,
+            dir.path().display()
+        );
+        let cfg = load_config_from_str(&cfg_toml).unwrap();
+        assert_eq!(
+            cfg.resolved_auth.jwks_url.as_deref(),
+            Some(format!("http://{jwks_addr}/.well-known/servworks-pq-jwks.json").as_str())
+        );
+
+        let http = reqwest::Client::new();
+        let count = cfg
+            .resolved_auth
+            .keys
+            .oath
+            .refresh_jwks(&http, cfg.resolved_auth.jwks_url.as_deref().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(count, 1);
+
+        let (jwt, _, _) = issuer_verifier
+            .issue(
+                "alice".into(),
+                std::time::Duration::from_secs(300),
+                vec!["bank".into()],
+                oath::claims::ServworksClaims::default(),
+                Some(oath::token::TokenAlg::MlDsa65),
+            )
+            .unwrap();
+        let verified = cfg
+            .resolved_auth
+            .keys
+            .verify(
+                &jwt,
+                cfg.resolved_auth.issuer.as_deref(),
+                cfg.resolved_auth.audiences.as_ref(),
+            )
+            .unwrap();
+        assert_eq!(verified.sub(), Some("alice"));
     }
 }
