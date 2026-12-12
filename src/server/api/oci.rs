@@ -1325,7 +1325,7 @@ async fn handle_referrers(
         .map_err(ServerError::database_error)?;
 
     let mut manifests = Vec::new();
-    let mut filtered = false;
+    let filtered = query.artifact_type.is_some();
     for row in rows {
         let Some(blob) = Blob::find_by_id(row.blob_id)
             .one(db)
@@ -1362,11 +1362,10 @@ async fn handle_referrers(
                 }
             }
         }
-        if let Some(want) = &query.artifact_type {
-            filtered = true;
-            if &artifact_type != want {
-                continue;
-            }
+        if let Some(want) = &query.artifact_type
+            && &artifact_type != want
+        {
+            continue;
         }
         manifests.push(json!({
             "mediaType": row.media_type,

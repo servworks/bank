@@ -64,8 +64,6 @@ let
       systemdRunArgs = lib.filter (s: s != "") (
         [
           "--quiet"
-          "--pipe"
-          "--pty"
           "--wait"
           "--collect"
           "--service-type=exec"
@@ -86,7 +84,12 @@ let
       );
     in
     pkgs.writeShellScriptBin "bank-admin" ''
+      io_flag="--pipe"
+      if [ -t 0 ] && [ -t 1 ]; then
+        io_flag="--pty"
+      fi
       exec systemd-run \
+        "$io_flag" \
         ${lib.concatStringsSep " \\\n        " systemdRunArgs} \
         ${bankAdminShim} "$@"
     '';
@@ -203,16 +206,6 @@ in
         ];
         default = "pretty";
       };
-
-      # Internal flags
-      useFlakeCompatOverlay = lib.mkOption {
-        description = ''
-          Whether to insert the overlay with flake-compat.
-        '';
-        type = types.bool;
-        internal = true;
-        default = true;
-      };
     };
   };
 
@@ -247,10 +240,10 @@ in
                 (tokenCfg.hs512_secret_file or null)
                 (tokenCfg.mldsa65-secret-file or null)
                 (tokenCfg.mldsa65_secret_file or null)
-                (tokenCfg.mldsa65-pubkey-file or null)
-                (tokenCfg.mldsa65_pubkey_file or null)
                 (tokenCfg.hs256-secret-file or null)
                 (tokenCfg.hs256_secret_file or null)
+                (tokenCfg.revocations-bearer-token-file or null)
+                (tokenCfg.revocations_bearer_token_file or null)
                 (tokenCfg.revocation-webhook-secret-file or null)
                 (tokenCfg.revocation_webhook_secret_file or null)
                 (proxyCfg.proxy-secret-file or null)
@@ -342,6 +335,7 @@ in
     };
 
     environment.systemPackages = [
+      cfg.package
       bankAdminWrapper
     ];
   };

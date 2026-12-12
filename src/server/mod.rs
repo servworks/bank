@@ -250,11 +250,12 @@ impl StateInner {
                 "Spawning revocation feed poller"
             );
             let state = Arc::clone(self);
-            let cfg = oath::revocation::RevocationPollerConfig {
-                url: revocations_url,
-                bearer_token: None,
+            let cfg = oath::revocation::RevocationPollerConfig::new(
+                revocations_url,
+                None,
+                resolved.revocations_bearer_token_file.clone(),
                 interval,
-            };
+            );
             handles.push(oath::revocation::spawn_revocation_poller(
                 cfg,
                 move |entries| {

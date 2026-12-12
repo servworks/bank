@@ -47,6 +47,8 @@ fn default_presign_ttl_secs() -> u64 {
 pub struct S3Backend {
     client: Client,
     config: Box<S3StorageConfig>,
+    bearer_provider: Option<BearerS3CredentialsProvider>,
+    region_clients: RwLock<std::collections::HashMap<String, Client>>,
 }
 
 /// S3 remote file storage configuration.
@@ -271,11 +273,22 @@ impl BearerS3CredentialsProvider {
             .expires_at
             .as_ref()
             .and_then(ExpiresAtField::to_system_time);
+        let now_secs = now
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
         let refresh_at = match expires_at {
             Some(exp) => {
-                let remaining = exp.duration_since(now).unwrap_or(Duration::from_secs(30));
-                let wait = remaining.mul_f64(0.8).max(Duration::from_secs(5));
-                now + wait
+                let exp_secs = exp
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                if exp_secs <= now_secs {
+                    now
+                } else {
+                    let target = oath::s3::compute_refresh_at(now_secs, exp_secs);
+                    UNIX_EPOCH + Duration::from_secs(target)
+                }
             }
             None => now + Duration::from_secs(300),
         };
@@ -287,11 +300,22 @@ impl BearerS3CredentialsProvider {
             expires_at,
             "bearer-s3-exchange",
         );
-        *guard = Some(CachedEphemeralCreds {
-            creds: creds.clone(),
-            refresh_at,
-        });
+        if expires_at.is_none_or(|exp| exp > now) {
+            *guard = Some(CachedEphemeralCreds {
+                creds: creds.clone(),
+                refresh_at,
+            });
+        } else {
+            *guard = None;
+        }
         Ok(creds)
+    }
+
+    async fn remaining_ttl(&self) -> Option<Duration> {
+        let now = SystemTime::now();
+        let entry = self.cache.read().await;
+        let exp = entry.as_ref()?.creds.expiry()?;
+        exp.duration_since(now).ok()
     }
 }
 
@@ -321,7 +345,15 @@ pub struct S3RemoteFile {
 
 impl S3Backend {
     pub async fn new(config: S3StorageConfig) -> ServerResult<Self> {
-        let s3_config = Self::config_builder(&config)
+        config.validate().map_err(ErrorKind::StorageError)?;
+        let bearer_provider = match (&config.credentials_url, &config.token_file) {
+            (Some(url), Some(token_file)) => Some(
+                BearerS3CredentialsProvider::new(url.clone(), token_file.clone())
+                    .map_err(ErrorKind::StorageError)?,
+            ),
+            _ => None,
+        };
+        let s3_config = Self::config_builder(&config, bearer_provider.as_ref())
             .await?
             .region(Region::new(config.region.to_owned()))
             .retry_config(RetryConfig::adaptive())
@@ -330,18 +362,21 @@ impl S3Backend {
         Ok(Self {
             client: Client::from_conf(s3_config),
             config: Box::new(config),
+            bearer_provider,
+            region_clients: RwLock::new(std::collections::HashMap::new()),
         })
     }
 
-    async fn config_builder(config: &S3StorageConfig) -> ServerResult<S3ConfigBuilder> {
+    async fn config_builder(
+        config: &S3StorageConfig,
+        bearer_provider: Option<&BearerS3CredentialsProvider>,
+    ) -> ServerResult<S3ConfigBuilder> {
         config.validate().map_err(ErrorKind::StorageError)?;
         let shared_config = aws_config::load_defaults(BehaviorVersion::v2026_01_12()).await;
         let mut builder = S3ConfigBuilder::from(&shared_config);
 
-        if let (Some(url), Some(token_file)) = (&config.credentials_url, &config.token_file) {
-            let provider = BearerS3CredentialsProvider::new(url.clone(), token_file.clone())
-                .map_err(ErrorKind::StorageError)?;
-            builder = builder.credentials_provider(provider);
+        if let Some(provider) = bearer_provider {
+            builder = builder.credentials_provider(provider.clone());
         } else if let Some((access_key, secret_key)) = config
             .resolve_static_credentials()
             .map_err(ErrorKind::StorageError)?
@@ -375,16 +410,22 @@ impl S3Backend {
             .into());
         };
 
-        // FIXME: Ugly
         let client = if self.client.config().region().unwrap().as_ref() == file.region {
             self.client.clone()
+        } else if let Some(cached) = self.region_clients.read().await.get(&file.region).cloned() {
+            cached
         } else {
-            // FIXME: Cache the client instance
-            let s3_conf = Self::config_builder(&self.config)
+            let s3_conf = Self::config_builder(&self.config, self.bearer_provider.as_ref())
                 .await?
                 .region(Region::new(file.region.to_owned()))
+                .retry_config(RetryConfig::adaptive())
                 .build();
-            Client::from_conf(s3_conf)
+            let created = Client::from_conf(s3_conf);
+            self.region_clients
+                .write()
+                .await
+                .insert(file.region.clone(), created.clone());
+            created
         };
 
         Ok((client, file))
@@ -400,8 +441,18 @@ impl S3Backend {
 
             Ok(Download::AsyncRead(Box::new(output.body.into_async_read())))
         } else {
-            let presign_config = PresigningConfig::expires_in(self.config.effective_presign_ttl())
-                .map_err(ServerError::storage_error)?;
+            let mut ttl = self.config.effective_presign_ttl();
+            if let Some(ref provider) = self.bearer_provider {
+                let _ = provider.fetch_or_cached().await;
+                if let Some(rem) = provider.remaining_ttl().await {
+                    let safe_rem = rem
+                        .saturating_sub(Duration::from_secs(5))
+                        .max(Duration::from_secs(MIN_PRESIGN_TTL_SECS));
+                    ttl = ttl.min(safe_rem);
+                }
+            }
+            let presign_config =
+                PresigningConfig::expires_in(ttl).map_err(ServerError::storage_error)?;
 
             let presigned = req
                 .presigned(presign_config)

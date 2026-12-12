@@ -49,12 +49,12 @@ itoa = "1.0.15"
 jwt-simple = "0.11.9"
 lazy_static = "1.5.0"
 nix-base32 = "0.2.0"
-notify = { version = "8.1.0", default-features = false, features = ["macos_fsevent"] }
-oath = { git = "https://github.com/servworks/gate.git", tag = "v0.3.0", features = ["full"] }
+notify = "8.1.0"
+oath = { path = "../gate/oath", features = ["full"] }
 pin-project = "1.1.10"
 rand = "0.10"
 regex = "1.11.1"
-reqwest = { version = "0.13.4", default-features = false, features = ["form", "json", "rustls", "stream"] }
+reqwest = { version = "0.13.4", default-features = false, features = ["json", "rustls", "stream"] }
 rsa = "0.10.0-rc.18"
 ryu = "1.0.20"
 sea-orm = { version = "2.0.0-rc.41", features = ["runtime-tokio-rustls", "macros", "sqlx-postgres", "sqlx-sqlite", "debug-print", "postgres-use-serial-pk"] }

@@ -78,7 +78,7 @@ pub struct TokenCreateArgs {
     pub name: Option<String>,
 
     /// Token validity period (e.g., "30d", "1y", "12h").
-    #[clap(long, default_value = "30d")]
+    #[clap(long, alias = "ttl", default_value = "30d")]
     pub validity: Duration,
 
     /// Grant full administrative privileges (`admin: true`).

@@ -140,6 +140,13 @@ pub struct AuthTokenConfig {
     pub revocations_url: Option<String>,
 
     #[serde(
+        rename = "revocations-bearer-token-file",
+        alias = "revocations_bearer_token_file",
+        default
+    )]
+    pub revocations_bearer_token_file: Option<PathBuf>,
+
+    #[serde(
         rename = "revocations-refresh-secs",
         alias = "revocations_refresh_secs",
         default = "default_revocations_refresh_secs"
@@ -180,6 +187,7 @@ impl Default for AuthTokenConfig {
             jwks_url: None,
             jwks_refresh_secs: default_jwks_refresh_secs(),
             revocations_url: None,
+            revocations_bearer_token_file: None,
             revocations_refresh_secs: default_revocations_refresh_secs(),
             revocation_webhook_secret_file: None,
             issuer: None,
@@ -254,6 +262,7 @@ pub struct ResolvedAuth {
     pub jwks_url: Option<String>,
     pub jwks_refresh_secs: u64,
     pub revocations_url: Option<String>,
+    pub revocations_bearer_token_file: Option<PathBuf>,
     pub revocations_refresh_secs: u64,
     #[debug(skip)]
     pub revocation_webhook_secret: Option<Zeroizing<String>>,
@@ -476,6 +485,7 @@ impl Config {
         let mut jwks_url: Option<String> = None;
         let mut jwks_refresh_secs = default_jwks_refresh_secs();
         let mut revocations_url: Option<String> = None;
+        let mut revocations_bearer_token_file: Option<PathBuf> = None;
         let mut revocations_refresh_secs = default_revocations_refresh_secs();
         let mut revocation_webhook_secret: Option<Zeroizing<String>> = None;
 
@@ -508,6 +518,9 @@ impl Config {
                 && !url.trim().is_empty()
             {
                 revocations_url = Some(url.trim().to_owned());
+            }
+            if let Some(path) = &token_cfg.revocations_bearer_token_file {
+                revocations_bearer_token_file = Some(path.clone());
             }
             revocations_refresh_secs = token_cfg.revocations_refresh_secs.max(10);
             if let Some(path) = &token_cfg.revocation_webhook_secret_file {
@@ -660,6 +673,7 @@ impl Config {
             jwks_url,
             jwks_refresh_secs,
             revocations_url,
+            revocations_bearer_token_file,
             revocations_refresh_secs,
             revocation_webhook_secret,
             proxy,
