@@ -1,6 +1,6 @@
 [package]
 name = "bank"
-version = "0.1.5"
+version = "0.1.6"
 edition = "2024"
 publish = false
 description = "Multi-tenant Nix binary cache server and CLI"
@@ -50,7 +50,7 @@ jwt-simple = "0.11.9"
 lazy_static = "1.5.0"
 nix-base32 = "0.2.0"
 notify = "8.1.0"
-oath = { path = "../gate/oath", features = ["full"] }
+oath = { git = "https://github.com/servworks/gate.git", tag = "v0.3.1", features = ["full"] }
 pin-project = "1.1.10"
 rand = "0.10"
 regex = "1.11.1"
