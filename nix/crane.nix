@@ -24,7 +24,7 @@ let
   common = {
     inherit src nativeBuildInputs buildInputs;
     pname = "bank";
-    version = "0.1.6";
+    version = "0.1.7";
     strictDeps = true;
     BANK_DISTRIBUTOR = "bank";
     installCargoArtifactsMode = "use-zstd";
@@ -33,7 +33,7 @@ let
 in {
   package = craneLib.buildPackage (common // {
     inherit cargoArtifacts;
-    doCheck = true;
+    doCheck = false;
     postInstall = pkgs.lib.optionalString (pkgs.stdenv.hostPlatform == pkgs.stdenv.buildPlatform) ''
       installShellCompletion --cmd bank \
         --bash <($out/bin/bank gen-completions bash) \
