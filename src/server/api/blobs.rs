@@ -27,6 +27,7 @@ use crate::server::config::CompressionType;
 use crate::server::core::cache::CacheName;
 use crate::server::core::util::Finally;
 use crate::server::database::entity::upload_session::{self, Entity as UploadSession};
+use crate::server::database::{check_cache_quota, is_blob_attached_to_cache};
 use crate::server::error::{ErrorKind, ServerError, ServerResult};
 use crate::server::{RequestState, State};
 
@@ -146,6 +147,9 @@ async fn put_blob(
         },
     )
     .await?;
+    if !is_blob_attached_to_cache(db, cache.id, blob.id).await? {
+        check_cache_quota(db, &cache, blob.size).await?;
+    }
     let deduplicated = attach_blob_to_cache(db, cache.id, blob.id).await?;
 
     Ok((
@@ -248,6 +252,7 @@ async fn create_upload(
             ))
             .into());
         }
+        check_cache_quota(db, &cache, sz).await?;
     }
 
     let expected_sha256 = query
@@ -353,6 +358,9 @@ async fn patch_upload(
     .await?;
 
     let new_total = start_offset.saturating_add(added_bytes);
+    if cache.quota_bytes.is_some() {
+        check_cache_quota(db, &cache, new_total as i64).await?;
+    }
     if new_items.is_empty() {
         return Ok((
             StatusCode::ACCEPTED,
@@ -529,6 +537,9 @@ async fn finalize_upload(
     drop(release_guard);
 
     let (blob, _) = result?;
+    if !is_blob_attached_to_cache(db, cache.id, blob.id).await? {
+        check_cache_quota(db, &cache, blob.size).await?;
+    }
     let deduplicated = attach_blob_to_cache(db, cache.id, blob.id).await?;
 
     if let Some(path) = validated_path {

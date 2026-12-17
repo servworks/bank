@@ -46,8 +46,6 @@ enum ArtifactAction {
         compression: Option<String>,
         #[clap(long = "meta", value_name = "KEY=VAL")]
         meta: Vec<String>,
-        #[clap(long)]
-        json: bool,
     },
     /// Download a named artifact atomically, optionally verifying its Ed25519 signature.
     Pull {
@@ -73,15 +71,44 @@ enum ArtifactAction {
         kind: Option<String>,
         #[clap(long)]
         platform: Option<String>,
-        #[clap(long)]
-        json: bool,
     },
     /// Show metadata and signature for an artifact.
     Info {
         cache: CacheRef,
         remote_path: String,
+    },
+    /// Edit mutable metadata on an artifact without re-uploading bytes.
+    Edit {
+        cache: CacheRef,
+        remote_path: String,
         #[clap(long)]
-        json: bool,
+        platform: Option<String>,
+        #[clap(long)]
+        kind: Option<String>,
+        #[clap(long)]
+        content_type: Option<String>,
+        #[clap(long)]
+        ttl: Option<String>,
+        #[clap(long)]
+        ttl_secs: Option<u64>,
+        #[clap(long)]
+        expires_at: Option<String>,
+        #[clap(long)]
+        immutable: Option<bool>,
+        #[clap(long)]
+        metadata: Option<String>,
+    },
+    /// Mark an artifact as yanked with an optional reason.
+    Yank {
+        cache: CacheRef,
+        remote_path: String,
+        #[clap(long)]
+        reason: Option<String>,
+    },
+    /// Clear the yanked flag on an artifact.
+    Unyank {
+        cache: CacheRef,
+        remote_path: String,
     },
     /// Delete a named artifact (requires delete permission).
     Rm {
@@ -131,6 +158,7 @@ pub async fn run(opts: Opts) -> Result<()> {
     let sub = opts.command.as_artifact().unwrap();
     let config = Config::load_from(opts.config.as_deref())?;
     let server_override = opts.server.as_ref();
+    let as_json = opts.json;
 
     match &sub.command {
         ArtifactAction::Push {
@@ -146,7 +174,6 @@ pub async fn run(opts: Opts) -> Result<()> {
             ttl,
             compression,
             meta,
-            json: as_json,
         } => {
             let (_, server, cache_name) =
                 config.resolve_cache_with_overrides(cache, server_override)?;
@@ -247,7 +274,7 @@ pub async fn run(opts: Opts) -> Result<()> {
                 .await?
             };
 
-            if *as_json {
+            if as_json {
                 println!("{}", serde_json::to_string_pretty(&resp)?);
             } else {
                 let dedup = if resp["deduplicated"] == true {
@@ -397,7 +424,6 @@ pub async fn run(opts: Opts) -> Result<()> {
             git_ref,
             kind,
             platform,
-            json: as_json,
         } => {
             let (_, server, cache_name) =
                 config.resolve_cache_with_overrides(cache, server_override)?;
@@ -421,7 +447,7 @@ pub async fn run(opts: Opts) -> Result<()> {
             let list = api
                 .get_json_segments_query(&[cache_name.as_str(), "artifacts"], &query)
                 .await?;
-            if *as_json {
+            if as_json {
                 println!("{}", serde_json::to_string_pretty(&list)?);
             } else if let Some(arr) = list.as_array() {
                 for item in arr {
@@ -438,11 +464,7 @@ pub async fn run(opts: Opts) -> Result<()> {
                 }
             }
         }
-        ArtifactAction::Info {
-            cache,
-            remote_path,
-            json: as_json,
-        } => {
+        ArtifactAction::Info { cache, remote_path } => {
             let (_, server, cache_name) =
                 config.resolve_cache_with_overrides(cache, server_override)?;
             let api = ApiClient::from_server_config(server)?;
@@ -454,7 +476,7 @@ pub async fn run(opts: Opts) -> Result<()> {
                     .filter(|s| !s.is_empty()),
             );
             let meta = api.get_json_segments(&segs).await?;
-            if *as_json {
+            if as_json {
                 println!("{}", serde_json::to_string_pretty(&meta)?);
             } else {
                 println!(
@@ -467,6 +489,117 @@ pub async fn run(opts: Opts) -> Result<()> {
                 );
             }
         }
+        ArtifactAction::Edit {
+            cache,
+            remote_path,
+            platform,
+            kind,
+            content_type,
+            ttl,
+            ttl_secs,
+            expires_at,
+            immutable,
+            metadata,
+        } => {
+            let (_, server, cache_name) =
+                config.resolve_cache_with_overrides(cache, server_override)?;
+            let api = ApiClient::from_server_config(server)?;
+            let mut body = serde_json::Map::new();
+            if let Some(p) = platform {
+                body.insert("platform".to_owned(), json!(p));
+            }
+            if let Some(k) = kind {
+                body.insert("kind".to_owned(), json!(k));
+            }
+            if let Some(ct) = content_type {
+                body.insert("content_type".to_owned(), json!(ct));
+            }
+            if let Some(t) = ttl {
+                body.insert("ttl".to_owned(), json!(t));
+            }
+            if let Some(s) = ttl_secs {
+                body.insert("ttl_secs".to_owned(), json!(s));
+            }
+            if let Some(e) = expires_at {
+                body.insert("expires_at".to_owned(), json!(e));
+            }
+            if let Some(imm) = immutable {
+                body.insert("immutable".to_owned(), json!(imm));
+            }
+            if let Some(m) = metadata {
+                let parsed: Value = serde_json::from_str(m)
+                    .with_context(|| format!("invalid JSON for --metadata: {m:?}"))?;
+                body.insert("metadata".to_owned(), parsed);
+            }
+            let mut segs = vec!["api", "v1", "caches", cache_name.as_str(), "artifacts"];
+            segs.extend(
+                remote_path
+                    .trim_start_matches('/')
+                    .split('/')
+                    .filter(|s| !s.is_empty()),
+            );
+            let updated = api.patch_json_segments(&segs, &Value::Object(body)).await?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&updated)?);
+            } else {
+                println!(
+                    "updated {} (kind={}, yanked={}, immutable={})",
+                    updated["path"].as_str().unwrap_or(remote_path),
+                    updated["kind"].as_str().unwrap_or("-"),
+                    updated["yanked"].as_bool().unwrap_or(false),
+                    updated["immutable"].as_bool().unwrap_or(false),
+                );
+            }
+        }
+        ArtifactAction::Yank {
+            cache,
+            remote_path,
+            reason,
+        } => {
+            let (_, server, cache_name) =
+                config.resolve_cache_with_overrides(cache, server_override)?;
+            let api = ApiClient::from_server_config(server)?;
+            let mut body = json!({ "yanked": true });
+            if let Some(r) = reason {
+                body["yank_reason"] = json!(r);
+            }
+            let mut segs = vec!["api", "v1", "caches", cache_name.as_str(), "artifacts"];
+            segs.extend(
+                remote_path
+                    .trim_start_matches('/')
+                    .split('/')
+                    .filter(|s| !s.is_empty()),
+            );
+            let updated = api.patch_json_segments(&segs, &body).await?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&updated)?);
+            } else {
+                println!("yanked {}", updated["path"].as_str().unwrap_or(remote_path));
+            }
+        }
+        ArtifactAction::Unyank { cache, remote_path } => {
+            let (_, server, cache_name) =
+                config.resolve_cache_with_overrides(cache, server_override)?;
+            let api = ApiClient::from_server_config(server)?;
+            let mut segs = vec!["api", "v1", "caches", cache_name.as_str(), "artifacts"];
+            segs.extend(
+                remote_path
+                    .trim_start_matches('/')
+                    .split('/')
+                    .filter(|s| !s.is_empty()),
+            );
+            let updated = api
+                .patch_json_segments(&segs, &json!({ "yanked": false }))
+                .await?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&updated)?);
+            } else {
+                println!(
+                    "unyanked {}",
+                    updated["path"].as_str().unwrap_or(remote_path)
+                );
+            }
+        }
         ArtifactAction::Rm { cache, remote_path } => {
             let (_, server, cache_name) =
                 config.resolve_cache_with_overrides(cache, server_override)?;
@@ -475,7 +608,11 @@ pub async fn run(opts: Opts) -> Result<()> {
             let mut segs = vec![cache_name.as_str(), "files"];
             segs.extend(clean.split('/').filter(|s| !s.is_empty()));
             api.delete_segments(&segs).await?;
-            println!("deleted {clean}");
+            if as_json {
+                println!("{}", json!({ "deleted": true, "path": clean }));
+            } else {
+                println!("deleted {clean}");
+            }
         }
     }
     Ok(())

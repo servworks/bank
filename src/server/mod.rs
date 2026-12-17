@@ -9,12 +9,14 @@ pub mod database;
 pub mod error;
 pub mod gc;
 mod middleware;
+pub mod mldsa65_verify;
 mod narinfo;
 pub mod nix_manifest;
 pub mod oobe;
 pub mod serve;
 mod storage;
 pub mod token;
+pub mod upstream;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -131,11 +133,14 @@ pub struct StateInner {
 
     /// Server metrics counters.
     metrics: ServerMetrics,
+
+    /// In-memory tracking of upstream pre-warm job reports.
+    prewarm_jobs: upstream::PrewarmJobStore,
 }
 
 /// Request state.
 #[derive(Debug)]
-struct RequestStateInner {
+pub(crate) struct RequestStateInner {
     /// Auth state.
     auth: AuthState,
 
@@ -166,6 +171,7 @@ impl StateInner {
             storage: OnceCell::new(),
             ephemeral_auth: EphemeralAuthStore::new(),
             metrics: ServerMetrics::new(),
+            prewarm_jobs: upstream::PrewarmJobStore::new(),
         })
     }
 

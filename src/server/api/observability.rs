@@ -10,12 +10,13 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
+use sea_orm::sea_query::{Expr, Query as SeaQuery};
 use sea_orm::{ColumnTrait, ConnectionTrait, EntityTrait, PaginatorTrait, QueryFilter, Statement};
 use serde_json::{Value, json};
 
-use crate::server::database::entity::artifact::Entity as Artifact;
+use crate::server::database::entity::artifact::{self, Entity as Artifact};
 use crate::server::database::entity::blob::Entity as Blob;
-use crate::server::database::entity::cache::Entity as Cache;
+use crate::server::database::entity::cache::{self, Entity as Cache};
 use crate::server::database::entity::token::{self, Entity as TokenEntity};
 use crate::server::error::{ErrorKind, ServerResult};
 use crate::server::storage::StorageBackend;
@@ -157,7 +158,11 @@ async fn metrics(
     );
 
     if let Ok(db) = state.database().await {
-        if let Ok(caches) = Cache::find().count(db).await {
+        if let Ok(caches) = Cache::find()
+            .filter(cache::Column::DeletedAt.is_null())
+            .count(db)
+            .await
+        {
             let _ = writeln!(out, "# HELP bank_caches_total Number of configured caches.");
             let _ = writeln!(out, "# TYPE bank_caches_total gauge");
             let _ = writeln!(out, "bank_caches_total {caches}");
@@ -167,7 +172,16 @@ async fn metrics(
             let _ = writeln!(out, "# TYPE bank_blobs_total gauge");
             let _ = writeln!(out, "bank_blobs_total {blobs}");
         }
-        if let Ok(artifacts) = Artifact::find().count(db).await {
+        let active_caches = SeaQuery::select()
+            .from(Cache)
+            .expr(Expr::col(cache::Column::Id))
+            .and_where(cache::Column::DeletedAt.is_null())
+            .to_owned();
+        if let Ok(artifacts) = Artifact::find()
+            .filter(artifact::Column::CacheId.in_subquery(active_caches))
+            .count(db)
+            .await
+        {
             let _ = writeln!(
                 out,
                 "# HELP bank_artifacts_total Number of stored generic and release artifacts."
@@ -186,6 +200,41 @@ async fn metrics(
             );
             let _ = writeln!(out, "# TYPE bank_revoked_tokens_total gauge");
             let _ = writeln!(out, "bank_revoked_tokens_total {revoked}");
+        }
+        if let Ok(Some(row)) = db
+            .query_one_raw(Statement::from_string(
+                db.get_database_backend(),
+                "SELECT \
+                 COALESCE(CAST(SUM(u.hits) AS BIGINT), 0) AS hits, \
+                 COALESCE(CAST(SUM(u.misses) AS BIGINT), 0) AS misses, \
+                 COALESCE(CAST(SUM(u.errors) AS BIGINT), 0) AS errors \
+                 FROM cache_upstream u \
+                 INNER JOIN cache c ON c.id = u.cache_id AND c.deleted_at IS NULL"
+                    .to_owned(),
+            ))
+            .await
+        {
+            let hits: i64 = row.try_get("", "hits").unwrap_or(0);
+            let misses: i64 = row.try_get("", "misses").unwrap_or(0);
+            let errors: i64 = row.try_get("", "errors").unwrap_or(0);
+            let _ = writeln!(
+                out,
+                "# HELP bank_upstream_hits_total Total upstream pull-through and pre-warm hits."
+            );
+            let _ = writeln!(out, "# TYPE bank_upstream_hits_total counter");
+            let _ = writeln!(out, "bank_upstream_hits_total {hits}");
+            let _ = writeln!(
+                out,
+                "# HELP bank_upstream_misses_total Total upstream pull-through and pre-warm misses."
+            );
+            let _ = writeln!(out, "# TYPE bank_upstream_misses_total counter");
+            let _ = writeln!(out, "bank_upstream_misses_total {misses}");
+            let _ = writeln!(
+                out,
+                "# HELP bank_upstream_errors_total Total upstream pull-through and pre-warm errors."
+            );
+            let _ = writeln!(out, "# TYPE bank_upstream_errors_total counter");
+            let _ = writeln!(out, "bank_upstream_errors_total {errors}");
         }
     }
 

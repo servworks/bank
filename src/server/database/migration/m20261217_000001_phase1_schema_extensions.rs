@@ -1,0 +1,325 @@
+use sea_orm_migration::prelude::*;
+
+use crate::server::database::entity::{
+    artifact, cache, gc_run, lfs_object, object, oci_manifest, token,
+};
+
+pub struct Migration;
+
+impl MigrationName for Migration {
+    fn name(&self) -> &str {
+        "m20261217_000001_phase1_schema_extensions"
+    }
+}
+
+#[async_trait::async_trait]
+impl MigrationTrait for Migration {
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        // cache.quota_bytes
+        manager
+            .alter_table(
+                Table::alter()
+                    .table(cache::Entity)
+                    .add_column(
+                        ColumnDef::new(cache::Column::QuotaBytes)
+                            .big_integer()
+                            .null(),
+                    )
+                    .to_owned(),
+            )
+            .await?;
+
+        // token metadata columns
+        manager
+            .alter_table(
+                Table::alter()
+                    .table(token::Entity)
+                    .add_column(ColumnDef::new(token::Column::PermissionsJson).text().null())
+                    .to_owned(),
+            )
+            .await?;
+        manager
+            .alter_table(
+                Table::alter()
+                    .table(token::Entity)
+                    .add_column(ColumnDef::new(token::Column::Alg).string_len(32).null())
+                    .to_owned(),
+            )
+            .await?;
+        manager
+            .alter_table(
+                Table::alter()
+                    .table(token::Entity)
+                    .add_column(ColumnDef::new(token::Column::CreatedBy).string().null())
+                    .to_owned(),
+            )
+            .await?;
+        manager
+            .alter_table(
+                Table::alter()
+                    .table(token::Entity)
+                    .add_column(
+                        ColumnDef::new(token::Column::LastUsedAt)
+                            .timestamp_with_time_zone()
+                            .null(),
+                    )
+                    .to_owned(),
+            )
+            .await?;
+
+        // object.download_count
+        manager
+            .alter_table(
+                Table::alter()
+                    .table(object::Entity)
+                    .add_column(
+                        ColumnDef::new(object::Column::DownloadCount)
+                            .big_integer()
+                            .not_null()
+                            .default(0),
+                    )
+                    .to_owned(),
+            )
+            .await?;
+
+        // artifact.download_count, yanked, yank_reason
+        manager
+            .alter_table(
+                Table::alter()
+                    .table(artifact::Entity)
+                    .add_column(
+                        ColumnDef::new(artifact::Column::DownloadCount)
+                            .big_integer()
+                            .not_null()
+                            .default(0),
+                    )
+                    .to_owned(),
+            )
+            .await?;
+        manager
+            .alter_table(
+                Table::alter()
+                    .table(artifact::Entity)
+                    .add_column(
+                        ColumnDef::new(artifact::Column::Yanked)
+                            .boolean()
+                            .not_null()
+                            .default(false),
+                    )
+                    .to_owned(),
+            )
+            .await?;
+        manager
+            .alter_table(
+                Table::alter()
+                    .table(artifact::Entity)
+                    .add_column(ColumnDef::new(artifact::Column::YankReason).text().null())
+                    .to_owned(),
+            )
+            .await?;
+
+        // oci_manifest.download_count
+        manager
+            .alter_table(
+                Table::alter()
+                    .table(oci_manifest::Entity)
+                    .add_column(
+                        ColumnDef::new(oci_manifest::Column::DownloadCount)
+                            .big_integer()
+                            .not_null()
+                            .default(0),
+                    )
+                    .to_owned(),
+            )
+            .await?;
+
+        // lfs_object.download_count
+        manager
+            .alter_table(
+                Table::alter()
+                    .table(lfs_object::Entity)
+                    .add_column(
+                        ColumnDef::new(lfs_object::Column::DownloadCount)
+                            .big_integer()
+                            .not_null()
+                            .default(0),
+                    )
+                    .to_owned(),
+            )
+            .await?;
+
+        // gc_run table
+        manager
+            .create_table(
+                Table::create()
+                    .table(gc_run::Entity)
+                    .if_not_exists()
+                    .col(
+                        ColumnDef::new(gc_run::Column::Id)
+                            .big_integer()
+                            .not_null()
+                            .auto_increment()
+                            .primary_key(),
+                    )
+                    .col(
+                        ColumnDef::new(gc_run::Column::StartedAt)
+                            .timestamp_with_time_zone()
+                            .not_null(),
+                    )
+                    .col(
+                        ColumnDef::new(gc_run::Column::FinishedAt)
+                            .timestamp_with_time_zone()
+                            .null(),
+                    )
+                    .col(
+                        ColumnDef::new(gc_run::Column::DryRun)
+                            .boolean()
+                            .not_null()
+                            .default(false),
+                    )
+                    .col(ColumnDef::new(gc_run::Column::CacheName).string().null())
+                    .col(
+                        ColumnDef::new(gc_run::Column::ObjectsDeleted)
+                            .big_integer()
+                            .not_null()
+                            .default(0),
+                    )
+                    .col(
+                        ColumnDef::new(gc_run::Column::BlobsDeleted)
+                            .big_integer()
+                            .not_null()
+                            .default(0),
+                    )
+                    .col(
+                        ColumnDef::new(gc_run::Column::ChunksDeleted)
+                            .big_integer()
+                            .not_null()
+                            .default(0),
+                    )
+                    .col(
+                        ColumnDef::new(gc_run::Column::BytesReclaimed)
+                            .big_integer()
+                            .not_null()
+                            .default(0),
+                    )
+                    .col(
+                        ColumnDef::new(gc_run::Column::Status)
+                            .string_len(32)
+                            .not_null(),
+                    )
+                    .col(ColumnDef::new(gc_run::Column::Error).text().null())
+                    .to_owned(),
+            )
+            .await?;
+
+        manager
+            .create_index(
+                Index::create()
+                    .name("idx-gc-run-started-at")
+                    .if_not_exists()
+                    .table(gc_run::Entity)
+                    .col(gc_run::Column::StartedAt)
+                    .to_owned(),
+            )
+            .await?;
+
+        Ok(())
+    }
+
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        manager
+            .drop_table(Table::drop().table(gc_run::Entity).if_exists().to_owned())
+            .await?;
+
+        manager
+            .alter_table(
+                Table::alter()
+                    .table(lfs_object::Entity)
+                    .drop_column(lfs_object::Column::DownloadCount)
+                    .to_owned(),
+            )
+            .await?;
+        manager
+            .alter_table(
+                Table::alter()
+                    .table(oci_manifest::Entity)
+                    .drop_column(oci_manifest::Column::DownloadCount)
+                    .to_owned(),
+            )
+            .await?;
+        manager
+            .alter_table(
+                Table::alter()
+                    .table(artifact::Entity)
+                    .drop_column(artifact::Column::YankReason)
+                    .to_owned(),
+            )
+            .await?;
+        manager
+            .alter_table(
+                Table::alter()
+                    .table(artifact::Entity)
+                    .drop_column(artifact::Column::Yanked)
+                    .to_owned(),
+            )
+            .await?;
+        manager
+            .alter_table(
+                Table::alter()
+                    .table(artifact::Entity)
+                    .drop_column(artifact::Column::DownloadCount)
+                    .to_owned(),
+            )
+            .await?;
+        manager
+            .alter_table(
+                Table::alter()
+                    .table(object::Entity)
+                    .drop_column(object::Column::DownloadCount)
+                    .to_owned(),
+            )
+            .await?;
+        manager
+            .alter_table(
+                Table::alter()
+                    .table(token::Entity)
+                    .drop_column(token::Column::LastUsedAt)
+                    .to_owned(),
+            )
+            .await?;
+        manager
+            .alter_table(
+                Table::alter()
+                    .table(token::Entity)
+                    .drop_column(token::Column::CreatedBy)
+                    .to_owned(),
+            )
+            .await?;
+        manager
+            .alter_table(
+                Table::alter()
+                    .table(token::Entity)
+                    .drop_column(token::Column::Alg)
+                    .to_owned(),
+            )
+            .await?;
+        manager
+            .alter_table(
+                Table::alter()
+                    .table(token::Entity)
+                    .drop_column(token::Column::PermissionsJson)
+                    .to_owned(),
+            )
+            .await?;
+        manager
+            .alter_table(
+                Table::alter()
+                    .table(cache::Entity)
+                    .drop_column(cache::Column::QuotaBytes)
+                    .to_owned(),
+            )
+            .await?;
+
+        Ok(())
+    }
+}

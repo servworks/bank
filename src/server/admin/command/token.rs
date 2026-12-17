@@ -13,6 +13,7 @@ use serde::Serialize;
 use tempfile::NamedTempFile;
 
 use crate::server::access::Token;
+use crate::server::api::v1::auth::serialize_token_permissions;
 use crate::server::config::Config;
 use crate::server::core::cache::CacheNamePattern;
 use crate::server::database::entity::token::{self, Entity as TokenEntity};
@@ -51,16 +52,9 @@ pub enum TokenAction {
     /// Create a signed PQ JWS token and record its `jti` in the database ledger.
     Create(Box<TokenCreateArgs>),
     /// List recorded and revoked tokens from the database ledger.
-    List {
-        #[clap(long)]
-        json: bool,
-    },
+    List,
     /// Revoke a token by `jti` (inserts a tombstone even for externally minted `jti`s).
-    Revoke {
-        jti: String,
-        #[clap(long)]
-        json: bool,
-    },
+    Revoke { jti: String },
 }
 
 #[derive(Debug, Parser)]
@@ -116,10 +110,6 @@ pub struct TokenCreateArgs {
     /// Cache pattern granted destroy-cache permission.
     #[clap(long = "destroy-cache", value_name = "PATTERN")]
     pub destroy_cache_patterns: Vec<CacheNamePattern>,
-
-    /// Output JSON instead of a bare token string.
-    #[clap(long)]
-    pub json: bool,
 }
 
 #[derive(Serialize)]
@@ -232,12 +222,16 @@ pub fn build_token_from_args(args: &TokenCreateArgs) -> Result<Token> {
     Ok(token)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn record_token_in_db(
     db: &DatabaseConnection,
     jti: String,
     name: String,
     subject: String,
     expires_at: Option<DateTime<Utc>>,
+    permissions_json: Option<String>,
+    alg: Option<String>,
+    created_by: Option<String>,
 ) -> Result<()> {
     TokenEntity::insert(token::ActiveModel {
         jti: Set(jti),
@@ -246,6 +240,10 @@ pub async fn record_token_in_db(
         expires_at: Set(expires_at),
         revoked: Set(false),
         created_at: Set(Utc::now()),
+        permissions_json: Set(permissions_json),
+        alg: Set(alg),
+        created_by: Set(created_by),
+        last_used_at: Set(None),
     })
     .exec(db)
     .await?;
@@ -269,6 +267,10 @@ pub async fn revoke_token_in_db(db: &DatabaseConnection, jti: &str) -> Result<()
             expires_at: Set(None),
             revoked: Set(true),
             created_at: Set(Utc::now()),
+            permissions_json: Set(None),
+            alg: Set(None),
+            created_by: Set(None),
+            last_used_at: Set(None),
         })
         .exec(db)
         .await?;
@@ -276,7 +278,7 @@ pub async fn revoke_token_in_db(db: &DatabaseConnection, jti: &str) -> Result<()
     Ok(())
 }
 
-pub async fn run(config: Config, action: TokenAction) -> Result<()> {
+pub async fn run(config: Config, action: TokenAction, json: bool) -> Result<()> {
     match action {
         TokenAction::Keygen { alg, out } => run_keygen(alg, out),
         TokenAction::Create(args) => {
@@ -303,13 +305,24 @@ pub async fn run(config: Config, action: TokenAction) -> Result<()> {
             let jti = token.jti().unwrap().to_string();
             let expires_at = DateTime::from_timestamp(token.expires_at_unix(), 0);
             let label = args.name.unwrap_or_else(|| args.sub.clone());
+            let permissions_json = serialize_token_permissions(token.is_admin(), token.caches());
 
             let db = Database::connect(&config.database.url)
                 .await
                 .context("failed to connect to database")?;
-            record_token_in_db(&db, jti.clone(), label, args.sub.clone(), expires_at).await?;
+            record_token_in_db(
+                &db,
+                jti.clone(),
+                label,
+                args.sub.clone(),
+                expires_at,
+                Some(permissions_json),
+                Some(alg.to_string()),
+                Some("admin-cli".to_string()),
+            )
+            .await?;
 
-            if args.json {
+            if json {
                 let out = TokenCreateOutput {
                     token: encoded,
                     jti,
@@ -323,7 +336,7 @@ pub async fn run(config: Config, action: TokenAction) -> Result<()> {
             }
             Ok(())
         }
-        TokenAction::List { json } => {
+        TokenAction::List => {
             let db = Database::connect(&config.database.url).await?;
             let rows = TokenEntity::find()
                 .order_by_desc(token::Column::CreatedAt)
@@ -359,7 +372,7 @@ pub async fn run(config: Config, action: TokenAction) -> Result<()> {
             }
             Ok(())
         }
-        TokenAction::Revoke { jti, json } => {
+        TokenAction::Revoke { jti } => {
             let db = Database::connect(&config.database.url).await?;
             revoke_token_in_db(&db, &jti).await?;
             if json {

@@ -21,6 +21,15 @@ pub struct Model {
     pub revoked: bool,
 
     pub created_at: ChronoDateTimeUtc,
+
+    pub permissions_json: Option<String>,
+
+    #[sea_orm(column_type = "String(StringLen::N(32))")]
+    pub alg: Option<String>,
+
+    pub created_by: Option<String>,
+
+    pub last_used_at: Option<ChronoDateTimeUtc>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

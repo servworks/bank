@@ -8,9 +8,10 @@ use clap_complete::Shell;
 use bank::client;
 use bank::client::cache::ServerName;
 use bank::client::command::{
-    artifact::ArtifactCmd, cache::Cache, get_closure::GetClosure, login::Login, pin::PinCmd,
-    push::Push, release::ReleaseCmd, server::ServerCmd, ssh_key::SshKeyCmd, r#use::Use,
-    watch_store::WatchStore, whoami::Whoami,
+    api::ApiCmd, artifact::ArtifactCmd, cache::Cache, gc::GcCmd, get_closure::GetClosure,
+    lfs::LfsCmd, login::Login, object::ObjectCmd, oci::OciCmd, pin::PinCmd, push::Push,
+    release::ReleaseCmd, server::ServerCmd, ssh_key::SshKeyCmd, stats::StatsCmd, token::TokenCmd,
+    r#use::Use, watch_store::WatchStore, whoami::Whoami,
 };
 use bank::server::admin::{self, AdminCommand};
 use bank::server::serve::{self, ServeArgs};
@@ -29,6 +30,10 @@ struct Opts {
     /// Server name override for client commands.
     #[clap(long, global = true)]
     server: Option<ServerName>,
+
+    /// Emit machine-readable JSON output where supported.
+    #[clap(long, global = true)]
+    json: bool,
 
     #[clap(subcommand)]
     command: Command,
@@ -50,9 +55,16 @@ enum Command {
     SshKey(SshKeyCmd),
     Push(Push),
     Cache(Cache),
+    Object(ObjectCmd),
     Artifact(ArtifactCmd),
     Release(ReleaseCmd),
+    Oci(OciCmd),
+    Lfs(LfsCmd),
+    Token(TokenCmd),
+    Gc(GcCmd),
+    Stats(StatsCmd),
     Pin(PinCmd),
+    Api(ApiCmd),
     WatchStore(WatchStore),
     #[clap(hide = true)]
     GetClosure(GetClosure),
@@ -67,59 +79,186 @@ async fn main() -> Result<()> {
     }
 
     let opts = Opts::parse();
+    let json = opts.json;
     match opts.command {
         Command::Serve(serve_args) => serve::run(opts.config, serve_args).await,
-        Command::Admin { command } => admin::run(opts.config, command).await,
+        Command::Admin { command } => admin::run(opts.config, json, command).await,
         Command::Login(cmd) => {
             client::init_logging()?;
-            client::run_command(opts.config, opts.server, client::cli::Command::Login(cmd)).await
+            client::run_command(
+                opts.config,
+                opts.server,
+                json,
+                client::cli::Command::Login(cmd),
+            )
+            .await
         }
         Command::Use(cmd) => {
             client::init_logging()?;
-            client::run_command(opts.config, opts.server, client::cli::Command::Use(cmd)).await
+            client::run_command(
+                opts.config,
+                opts.server,
+                json,
+                client::cli::Command::Use(cmd),
+            )
+            .await
         }
         Command::Server(cmd) => {
             client::init_logging()?;
-            client::run_command(opts.config, opts.server, client::cli::Command::Server(cmd)).await
+            client::run_command(
+                opts.config,
+                opts.server,
+                json,
+                client::cli::Command::Server(cmd),
+            )
+            .await
         }
         Command::Whoami(cmd) => {
             client::init_logging()?;
-            client::run_command(opts.config, opts.server, client::cli::Command::Whoami(cmd)).await
+            client::run_command(
+                opts.config,
+                opts.server,
+                json,
+                client::cli::Command::Whoami(cmd),
+            )
+            .await
         }
         Command::SshKey(cmd) => {
             client::init_logging()?;
-            client::run_command(opts.config, opts.server, client::cli::Command::SshKey(cmd)).await
+            client::run_command(
+                opts.config,
+                opts.server,
+                json,
+                client::cli::Command::SshKey(cmd),
+            )
+            .await
         }
         Command::Push(cmd) => {
             client::init_logging()?;
-            client::run_command(opts.config, opts.server, client::cli::Command::Push(cmd)).await
+            client::run_command(
+                opts.config,
+                opts.server,
+                json,
+                client::cli::Command::Push(cmd),
+            )
+            .await
         }
         Command::Cache(cmd) => {
             client::init_logging()?;
-            client::run_command(opts.config, opts.server, client::cli::Command::Cache(cmd)).await
+            client::run_command(
+                opts.config,
+                opts.server,
+                json,
+                client::cli::Command::Cache(cmd),
+            )
+            .await
+        }
+        Command::Object(cmd) => {
+            client::init_logging()?;
+            client::run_command(
+                opts.config,
+                opts.server,
+                json,
+                client::cli::Command::Object(cmd),
+            )
+            .await
         }
         Command::Artifact(cmd) => {
             client::init_logging()?;
             client::run_command(
                 opts.config,
                 opts.server,
+                json,
                 client::cli::Command::Artifact(cmd),
             )
             .await
         }
         Command::Release(cmd) => {
             client::init_logging()?;
-            client::run_command(opts.config, opts.server, client::cli::Command::Release(cmd)).await
+            client::run_command(
+                opts.config,
+                opts.server,
+                json,
+                client::cli::Command::Release(cmd),
+            )
+            .await
+        }
+        Command::Oci(cmd) => {
+            client::init_logging()?;
+            client::run_command(
+                opts.config,
+                opts.server,
+                json,
+                client::cli::Command::Oci(cmd),
+            )
+            .await
+        }
+        Command::Lfs(cmd) => {
+            client::init_logging()?;
+            client::run_command(
+                opts.config,
+                opts.server,
+                json,
+                client::cli::Command::Lfs(cmd),
+            )
+            .await
+        }
+        Command::Token(cmd) => {
+            client::init_logging()?;
+            client::run_command(
+                opts.config,
+                opts.server,
+                json,
+                client::cli::Command::Token(cmd),
+            )
+            .await
+        }
+        Command::Gc(cmd) => {
+            client::init_logging()?;
+            client::run_command(
+                opts.config,
+                opts.server,
+                json,
+                client::cli::Command::Gc(cmd),
+            )
+            .await
+        }
+        Command::Stats(cmd) => {
+            client::init_logging()?;
+            client::run_command(
+                opts.config,
+                opts.server,
+                json,
+                client::cli::Command::Stats(cmd),
+            )
+            .await
         }
         Command::Pin(cmd) => {
             client::init_logging()?;
-            client::run_command(opts.config, opts.server, client::cli::Command::Pin(cmd)).await
+            client::run_command(
+                opts.config,
+                opts.server,
+                json,
+                client::cli::Command::Pin(cmd),
+            )
+            .await
+        }
+        Command::Api(cmd) => {
+            client::init_logging()?;
+            client::run_command(
+                opts.config,
+                opts.server,
+                json,
+                client::cli::Command::Api(cmd),
+            )
+            .await
         }
         Command::WatchStore(cmd) => {
             client::init_logging()?;
             client::run_command(
                 opts.config,
                 opts.server,
+                json,
                 client::cli::Command::WatchStore(cmd),
             )
             .await
@@ -129,6 +268,7 @@ async fn main() -> Result<()> {
             client::run_command(
                 opts.config,
                 opts.server,
+                json,
                 client::cli::Command::GetClosure(cmd),
             )
             .await

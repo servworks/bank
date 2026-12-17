@@ -5,7 +5,7 @@ mod binary_cache;
 mod blobs;
 mod lfs;
 mod observability;
-mod oci;
+pub(crate) mod oci;
 mod pins;
 pub(crate) mod v1;
 

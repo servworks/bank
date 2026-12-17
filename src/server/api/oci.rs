@@ -19,21 +19,26 @@ use serde_json::{Value, json};
 use tokio::io::AsyncReadExt;
 use uuid::Uuid;
 
+use crate::server::api::v1::lfs_browse::detach_cache_blob_if_unreferenced;
 use crate::server::blobs::{
     IngestOptions, MAX_ACTIVE_UPLOAD_SESSIONS_PER_CACHE, MAX_BATCH_ITEMS, StagedChunk,
     attach_blob_to_cache, claim_and_delete_upload_session, finalize_staged_chunks,
     find_cache_blob_by_sha256, ingest_body, load_blob_chunks, parse_sha256_digest,
-    pin_staged_chunk_holders, release_staged_chunk_holders, serve_blob, stream_stage_body_chunks,
+    percent_encode_path_segment, pin_staged_chunk_holders, release_staged_chunk_holders,
+    serve_blob, stream_stage_body_chunks,
 };
 use crate::server::config::CompressionType;
 use crate::server::core::cache::CacheName;
 use crate::server::core::util::Finally;
 use crate::server::database::entity::blob::{BlobModel, Entity as Blob};
+use crate::server::database::entity::cache::{self, Entity as Cache};
 use crate::server::database::entity::oci_manifest::{self, Entity as OciManifest};
 use crate::server::database::entity::oci_manifest_blob::{self, Entity as OciManifestBlob};
 use crate::server::database::entity::oci_tag::{self, Entity as OciTag};
 use crate::server::database::entity::upload_session::{self, Entity as UploadSession};
-use crate::server::database::{BankDatabase, BlobGuard};
+use crate::server::database::{
+    BankDatabase, BlobGuard, check_cache_quota, is_blob_attached_to_cache,
+};
 use crate::server::error::{ErrorKind, ServerError, ServerResult};
 use crate::server::storage::{Download, StorageBackend};
 use crate::server::{RequestState, State};
@@ -42,18 +47,57 @@ const OCI_VERSION_HEADER: HeaderName = HeaderName::from_static("docker-distribut
 const OCI_DIGEST_HEADER: HeaderName = HeaderName::from_static("docker-content-digest");
 const OCI_UPLOAD_UUID_HEADER: HeaderName = HeaderName::from_static("docker-upload-uuid");
 
+pub(crate) fn oci_error_response(err: ServerError) -> Response {
+    let (status, name, message) = err.into_status_and_details();
+    let code = match (status, name) {
+        (StatusCode::UNAUTHORIZED, _) => "UNAUTHORIZED",
+        (StatusCode::FORBIDDEN, _) => "DENIED",
+        (StatusCode::NOT_FOUND, "NoSuchCache") => "NAME_UNKNOWN",
+        (StatusCode::NOT_FOUND, "NoSuchArtifact") => "MANIFEST_UNKNOWN",
+        (StatusCode::NOT_FOUND, _) => "NAME_UNKNOWN",
+        (StatusCode::RANGE_NOT_SATISFIABLE, _) => "BLOB_UPLOAD_INVALID",
+        (StatusCode::PAYLOAD_TOO_LARGE, _) => "SIZE_INVALID",
+        (StatusCode::INSUFFICIENT_STORAGE, _) => "DENIED",
+        (StatusCode::TOO_MANY_REQUESTS, _) => "TOOMANYREQUESTS",
+        (StatusCode::CONFLICT, _) => "DENIED",
+        (StatusCode::BAD_REQUEST, _) => "UNSUPPORTED",
+        _ => "UNKNOWN",
+    };
+    let body = serde_json::to_vec(&json!({
+        "errors": [{
+            "code": code,
+            "message": message,
+            "detail": Value::Null,
+        }]
+    }))
+    .unwrap_or_else(|_| b"{\"errors\":[]}".to_vec());
+    (
+        status,
+        [
+            (OCI_VERSION_HEADER, HeaderValue::from_static("registry/2.0")),
+            (
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json"),
+            ),
+        ],
+        body,
+    )
+        .into_response()
+}
+
 pub fn get_router() -> Router {
     Router::new()
         .route("/v2", get(v2_root))
         .route("/v2/", get(v2_root))
+        .route("/v2/_catalog", get(v2_catalog))
         .route("/v2/{cache}/{*rest}", any(dispatch_v2))
 }
 
-async fn v2_root(Extension(state): Extension<State>) -> ServerResult<Response> {
+async fn v2_root(Extension(state): Extension<State>) -> Response {
     if !state.config.artifacts.enable_oci {
-        return Err(ErrorKind::FeatureDisabled.into());
+        return oci_error_response(ErrorKind::FeatureDisabled.into());
     }
-    Ok((
+    (
         StatusCode::OK,
         [
             (OCI_VERSION_HEADER, HeaderValue::from_static("registry/2.0")),
@@ -64,7 +108,111 @@ async fn v2_root(Extension(state): Extension<State>) -> ServerResult<Response> {
         ],
         "{}",
     )
-        .into_response())
+        .into_response()
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct CatalogQuery {
+    #[serde(default)]
+    n: Option<usize>,
+    #[serde(default)]
+    last: Option<String>,
+}
+
+async fn v2_catalog(
+    Extension(state): Extension<State>,
+    Extension(req_state): Extension<RequestState>,
+    Query(query): Query<CatalogQuery>,
+) -> Response {
+    match v2_catalog_inner(&state, &req_state, &query).await {
+        Ok(resp) => resp,
+        Err(err) => oci_error_response(err),
+    }
+}
+
+async fn v2_catalog_inner(
+    state: &State,
+    req_state: &RequestState,
+    query: &CatalogQuery,
+) -> ServerResult<Response> {
+    if !state.config.artifacts.enable_oci {
+        return Err(ErrorKind::FeatureDisabled.into());
+    }
+    let db = state.database().await?;
+    let caches = Cache::find()
+        .filter(cache::Column::DeletedAt.is_null())
+        .all(db)
+        .await
+        .map_err(ServerError::database_error)?;
+
+    let mut visible_caches: Vec<cache::Model> = Vec::new();
+    for c in caches {
+        let allowed = c.is_public
+            || req_state.auth.is_admin()
+            || CacheName::new(c.name.clone())
+                .map(|cn| req_state.auth.get_permission_for_cache(&cn, false).pull)
+                .unwrap_or(false);
+        if allowed {
+            visible_caches.push(c);
+        }
+    }
+
+    let mut repos: Vec<String> = Vec::new();
+    let mut seen = HashSet::new();
+    for c in visible_caches {
+        let rows = OciManifest::find()
+            .filter(oci_manifest::Column::CacheId.eq(c.id))
+            .all(db)
+            .await
+            .map_err(ServerError::database_error)?;
+        for m in rows {
+            let full = format!("{}/{}", c.name, m.repository);
+            if seen.insert(full.clone()) {
+                repos.push(full);
+            }
+        }
+    }
+    repos.sort();
+
+    if let Some(last) = query.last.as_deref().filter(|s| !s.is_empty()) {
+        repos.retain(|r| r.as_str() > last);
+    }
+
+    let mut link_hdr: Option<String> = None;
+    if let Some(n) = query.n {
+        if n == 0 {
+            repos.clear();
+        } else if repos.len() > n {
+            repos.truncate(n);
+            if let Some(last_item) = repos.last() {
+                let encoded_last = percent_encode_path_segment(last_item);
+                link_hdr = Some(format!(
+                    "</v2/_catalog?last={encoded_last}&n={n}>; rel=\"next\""
+                ));
+            }
+        }
+    }
+
+    let body = serde_json::to_vec(&json!({ "repositories": repos }))
+        .map_err(ServerError::request_error)?;
+    let mut resp = (
+        StatusCode::OK,
+        [
+            (OCI_VERSION_HEADER, HeaderValue::from_static("registry/2.0")),
+            (
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json"),
+            ),
+        ],
+        body,
+    )
+        .into_response();
+    if let Some(link) = link_hdr
+        && let Ok(hv) = HeaderValue::from_str(&link)
+    {
+        resp.headers_mut().insert(header::LINK, hv);
+    }
+    Ok(resp)
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -77,6 +225,10 @@ struct OciQuery {
     from: Option<String>,
     #[serde(rename = "artifactType", default)]
     artifact_type: Option<String>,
+    #[serde(default)]
+    n: Option<usize>,
+    #[serde(default)]
+    last: Option<String>,
 }
 
 enum OciRoute<'a> {
@@ -126,7 +278,7 @@ fn parse_oci_route(rest: &str) -> Option<OciRoute<'_>> {
     None
 }
 
-fn validate_oci_repo(repo: &str) -> ServerResult<()> {
+pub(crate) fn validate_oci_repo(repo: &str) -> ServerResult<()> {
     if repo.is_empty() || repo.len() > 256 {
         return Err(ErrorKind::RequestError(anyhow!("invalid OCI repository name")).into());
     }
@@ -147,7 +299,7 @@ fn validate_oci_repo(repo: &str) -> ServerResult<()> {
     Ok(())
 }
 
-fn validate_oci_reference(reference: &str) -> ServerResult<()> {
+pub(crate) fn validate_oci_reference(reference: &str) -> ServerResult<()> {
     if reference.contains(':') {
         let _ = parse_sha256_digest(reference)?;
         return Ok(());
@@ -215,8 +367,29 @@ fn parse_oci_content_range(raw: &str) -> Option<(u64, u64)> {
 async fn dispatch_v2(
     Extension(state): Extension<State>,
     Extension(req_state): Extension<RequestState>,
-    Path((cache_name, rest)): Path<(CacheName, String)>,
+    Path((raw_cache, rest)): Path<(String, String)>,
     Query(query): Query<OciQuery>,
+    method: Method,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    let res = dispatch_v2_inner(
+        state, req_state, raw_cache, rest, query, method, headers, body,
+    )
+    .await;
+    match res {
+        Ok(resp) => resp,
+        Err(err) => oci_error_response(err),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn dispatch_v2_inner(
+    state: State,
+    req_state: RequestState,
+    raw_cache: String,
+    rest: String,
+    query: OciQuery,
     method: Method,
     headers: HeaderMap,
     body: Body,
@@ -224,6 +397,7 @@ async fn dispatch_v2(
     if !state.config.artifacts.enable_oci {
         return Err(ErrorKind::FeatureDisabled.into());
     }
+    let cache_name = CacheName::new(raw_cache)?;
 
     let route = parse_oci_route(&rest).ok_or(ErrorKind::NotFound)?;
     match route {
@@ -234,6 +408,7 @@ async fn dispatch_v2(
                     handle_get_blob(&state, &req_state, &cache_name, digest, &method, &headers)
                         .await
                 }
+                Method::DELETE => handle_delete_blob(&state, &req_state, &cache_name, digest).await,
                 _ => Err(ErrorKind::NotFound.into()),
             }
         }
@@ -248,6 +423,9 @@ async fn dispatch_v2(
             validate_oci_repo(repo)?;
             validate_oci_uuid(uuid)?;
             match method {
+                Method::GET => {
+                    handle_get_upload_status(&state, &req_state, &cache_name, repo, uuid).await
+                }
                 Method::PATCH => {
                     handle_patch_upload(&state, &req_state, &cache_name, repo, uuid, &headers, body)
                         .await
@@ -299,7 +477,7 @@ async fn dispatch_v2(
             if method != Method::GET {
                 return Err(ErrorKind::NotFound.into());
             }
-            handle_tags_list(&state, &req_state, &cache_name, repo).await
+            handle_tags_list(&state, &req_state, &cache_name, repo, &query).await
         }
         OciRoute::Referrers { repo, digest } => {
             validate_oci_repo(repo)?;
@@ -364,6 +542,110 @@ async fn handle_get_blob(
     .await
 }
 
+async fn handle_delete_blob(
+    state: &State,
+    req_state: &RequestState,
+    cache_name: &CacheName,
+    digest: &str,
+) -> ServerResult<Response> {
+    let sha256 = parse_sha256_digest(digest)?;
+    let db = state.database().await?;
+    let cache = req_state
+        .auth
+        .auth_cache(db, cache_name, |cache, permission| {
+            permission.require_delete()?;
+            Ok(cache)
+        })
+        .await?;
+    req_state.set_public_cache(cache.is_public);
+
+    let blob = find_cache_blob_by_sha256(db, cache.id, &sha256, Some("none"))
+        .await?
+        .ok_or(ErrorKind::NoSuchArtifact)?;
+
+    let in_manifest = OciManifest::find()
+        .filter(oci_manifest::Column::CacheId.eq(cache.id))
+        .filter(oci_manifest::Column::BlobId.eq(blob.id))
+        .one(db)
+        .await
+        .map_err(ServerError::database_error)?
+        .is_some();
+    if in_manifest {
+        return Err(ErrorKind::Conflict(format!(
+            "OCI blob {digest} is referenced by a manifest in this cache"
+        ))
+        .into());
+    }
+
+    let manifest_subq = SeaQuery::select()
+        .from(OciManifest)
+        .expr(Expr::col(oci_manifest::Column::Id))
+        .and_where(oci_manifest::Column::CacheId.eq(cache.id))
+        .to_owned();
+    let in_manifest_blob = OciManifestBlob::find()
+        .filter(oci_manifest_blob::Column::BlobId.eq(blob.id))
+        .filter(oci_manifest_blob::Column::ManifestId.in_subquery(manifest_subq))
+        .one(db)
+        .await
+        .map_err(ServerError::database_error)?
+        .is_some();
+    if in_manifest_blob {
+        return Err(ErrorKind::Conflict(format!(
+            "OCI blob {digest} is referenced by a manifest in this cache"
+        ))
+        .into());
+    }
+
+    detach_cache_blob_if_unreferenced(db, cache.id, blob.id).await?;
+
+    Ok((
+        StatusCode::ACCEPTED,
+        [(OCI_VERSION_HEADER, HeaderValue::from_static("registry/2.0"))],
+    )
+        .into_response())
+}
+
+async fn handle_get_upload_status(
+    state: &State,
+    req_state: &RequestState,
+    cache_name: &CacheName,
+    repo: &str,
+    uuid: &str,
+) -> ServerResult<Response> {
+    let db = state.database().await?;
+    let cache = req_state
+        .auth
+        .auth_cache(db, cache_name, |cache, permission| {
+            permission.require_push()?;
+            Ok(cache)
+        })
+        .await?;
+    req_state.set_public_cache(cache.is_public);
+
+    let session = UploadSession::find_by_id(uuid)
+        .one(db)
+        .await
+        .map_err(ServerError::database_error)?
+        .filter(|s| s.cache_id == cache.id && s.expires_at > Utc::now())
+        .ok_or(ErrorKind::NoSuchArtifact)?;
+
+    let bytes = session.bytes_received.max(0) as u64;
+    let end = bytes.saturating_sub(1);
+    let range_hdr = format!("0-{end}");
+    let loc = format!("/v2/{}/{repo}/blobs/uploads/{uuid}", cache.name);
+
+    Ok((
+        StatusCode::NO_CONTENT,
+        [
+            (OCI_VERSION_HEADER, HeaderValue::from_static("registry/2.0")),
+            (header::LOCATION, header_val(&loc)?),
+            (OCI_UPLOAD_UUID_HEADER, header_val(uuid)?),
+            (header::RANGE, header_val(&range_hdr)?),
+        ],
+    )
+        .into_response())
+}
+
 async fn handle_start_upload(
     state: &State,
     req_state: &RequestState,
@@ -400,6 +682,9 @@ async fn handle_start_upload(
             .find_and_lock_cache_blob(src_cache.id, &sha256, Some("none"))
             .await?
     {
+        if !is_blob_attached_to_cache(db, cache.id, blob.id).await? {
+            check_cache_quota(db, &cache, blob.size).await?;
+        }
         let _ = attach_blob_to_cache(db, cache.id, blob.id).await?;
         let loc = format!("/v2/{}/{repo}/blobs/sha256:{}", cache.name, blob.sha256);
         let digest_hdr = format!("sha256:{}", blob.sha256);
@@ -427,6 +712,9 @@ async fn handle_start_upload(
             },
         )
         .await?;
+        if !is_blob_attached_to_cache(db, cache.id, blob.id).await? {
+            check_cache_quota(db, &cache, blob.size).await?;
+        }
         let _ = attach_blob_to_cache(db, cache.id, blob.id).await?;
         let loc = format!("/v2/{}/{repo}/blobs/sha256:{}", cache.name, blob.sha256);
         let digest_hdr = format!("sha256:{}", blob.sha256);
@@ -574,6 +862,9 @@ async fn handle_patch_upload(
     }
 
     let new_total = start_offset.saturating_add(added_bytes);
+    if cache.quota_bytes.is_some() {
+        check_cache_quota(db, &cache, new_total as i64).await?;
+    }
     if !new_items.is_empty() {
         let (guards, new_staged): (Vec<_>, Vec<StagedChunk>) = new_items.into_iter().unzip();
         pin_staged_chunk_holders(db, &new_staged).await?;
@@ -710,6 +1001,9 @@ async fn handle_put_upload(
     drop(release_guard);
 
     let (blob, _) = result?;
+    if !is_blob_attached_to_cache(db, cache.id, blob.id).await? {
+        check_cache_quota(db, &cache, blob.size).await?;
+    }
     let _ = attach_blob_to_cache(db, cache.id, blob.id).await?;
 
     let loc = format!("/v2/{}/{repo}/blobs/sha256:{}", cache.name, blob.sha256);
@@ -931,6 +1225,9 @@ async fn handle_put_manifest(
         },
     )
     .await?;
+    if !is_blob_attached_to_cache(db, cache.id, manifest_blob.id).await? {
+        check_cache_quota(db, &cache, manifest_blob.size).await?;
+    }
     let _ = attach_blob_to_cache(db, cache.id, manifest_blob.id).await?;
 
     let digest_str = format!("sha256:{}", manifest_blob.sha256);
@@ -1055,7 +1352,7 @@ async fn handle_put_manifest(
     Ok(resp)
 }
 
-async fn resolve_manifest(
+pub(crate) async fn resolve_manifest(
     db: &DatabaseConnection,
     cache_id: i64,
     repo: &str,
@@ -1115,6 +1412,18 @@ async fn handle_get_manifest(
         .await
         .map_err(ServerError::database_error)?
         .ok_or(ErrorKind::IncompleteNar)?;
+
+    if *method == Method::GET {
+        use sea_orm::ExprTrait as _;
+        let _ = OciManifest::update_many()
+            .col_expr(
+                oci_manifest::Column::DownloadCount,
+                Expr::col(oci_manifest::Column::DownloadCount).add(1),
+            )
+            .filter(oci_manifest::Column::Id.eq(manifest.id))
+            .exec(db)
+            .await;
+    }
 
     let mut extra = vec![
         (OCI_VERSION_HEADER, "registry/2.0".to_owned()),
@@ -1231,6 +1540,7 @@ async fn handle_tags_list(
     req_state: &RequestState,
     cache_name: &CacheName,
     repo: &str,
+    query: &OciQuery,
 ) -> ServerResult<Response> {
     let db = state.database().await?;
     let cache = req_state
@@ -1253,12 +1563,32 @@ async fn handle_tags_list(
         .collect();
     tags.sort();
 
+    if let Some(last) = query.last.as_deref().filter(|s| !s.is_empty()) {
+        tags.retain(|t| t.as_str() > last);
+    }
+
+    let mut link_hdr: Option<String> = None;
+    if let Some(n) = query.n {
+        if n == 0 {
+            tags.clear();
+        } else if tags.len() > n {
+            tags.truncate(n);
+            if let Some(last_tag) = tags.last() {
+                let encoded_last = percent_encode_path_segment(last_tag);
+                link_hdr = Some(format!(
+                    "</v2/{}/{repo}/tags/list?last={encoded_last}&n={n}>; rel=\"next\"",
+                    cache.name
+                ));
+            }
+        }
+    }
+
     let body = serde_json::to_vec(&json!({
         "name": format!("{}/{repo}", cache.name),
         "tags": tags,
     }))
     .map_err(ServerError::request_error)?;
-    Ok((
+    let mut resp = (
         StatusCode::OK,
         [
             (OCI_VERSION_HEADER, HeaderValue::from_static("registry/2.0")),
@@ -1269,11 +1599,20 @@ async fn handle_tags_list(
         ],
         body,
     )
-        .into_response())
+        .into_response();
+    if let Some(link) = link_hdr
+        && let Ok(hv) = HeaderValue::from_str(&link)
+    {
+        resp.headers_mut().insert(header::LINK, hv);
+    }
+    Ok(resp)
 }
 
-async fn read_manifest_blob_json(state: &State, blob: &BlobModel) -> ServerResult<Option<Value>> {
-    const MAX_MANIFEST_BYTES: usize = 10 * 1024 * 1024;
+pub(crate) async fn read_blob_bytes(
+    state: &State,
+    blob: &BlobModel,
+    max_bytes: usize,
+) -> ServerResult<Option<Vec<u8>>> {
     let db = state.database().await?;
     let storage = state.storage().await?;
     let pairs = load_blob_chunks(db, blob.id).await?;
@@ -1283,16 +1622,27 @@ async fn read_manifest_blob_json(state: &State, blob: &BlobModel) -> ServerResul
         let Download::AsyncRead(reader) = download else {
             return Ok(None);
         };
-        let remaining = MAX_MANIFEST_BYTES.saturating_sub(raw.len());
+        let remaining = max_bytes.saturating_sub(raw.len());
         let mut limited = reader.take(remaining as u64);
         limited
             .read_to_end(&mut raw)
             .await
             .map_err(ServerError::storage_error)?;
-        if raw.len() >= MAX_MANIFEST_BYTES {
+        if raw.len() >= max_bytes {
             break;
         }
     }
+    Ok(Some(raw))
+}
+
+pub(crate) async fn read_manifest_blob_json(
+    state: &State,
+    blob: &BlobModel,
+) -> ServerResult<Option<Value>> {
+    const MAX_MANIFEST_BYTES: usize = 10 * 1024 * 1024;
+    let Some(raw) = read_blob_bytes(state, blob, MAX_MANIFEST_BYTES).await? else {
+        return Ok(None);
+    };
     Ok(serde_json::from_slice::<Value>(&raw).ok())
 }
 

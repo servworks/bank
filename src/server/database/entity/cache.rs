@@ -49,6 +49,9 @@ pub struct Model {
 
     /// The retention period of the cache, in seconds.
     pub retention_period: Option<i32>,
+
+    /// Optional storage quota for the cache, in bytes.
+    pub quota_bytes: Option<i64>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

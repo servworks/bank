@@ -22,11 +22,13 @@ pub fn init_logging() -> Result<()> {
 pub async fn run_command(
     config: Option<PathBuf>,
     server: Option<ServerName>,
+    json: bool,
     command: cli::Command,
 ) -> Result<()> {
     let opts = cli::Opts {
         config,
         server,
+        json,
         command,
     };
     cli::dispatch(opts).await

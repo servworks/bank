@@ -16,6 +16,7 @@ pub struct Model {
     pub size: i64,
     pub created_by: Option<String>,
     pub created_at: ChronoDateTimeUtc,
+    pub download_count: i64,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

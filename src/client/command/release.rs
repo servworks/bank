@@ -49,8 +49,6 @@ enum ReleaseAction {
         /// Allow plain `http://` for non-loopback Veco URLs.
         #[clap(long)]
         insecure_http: bool,
-        #[clap(long)]
-        json: bool,
     },
     /// Download a single release asset (or all assets for a tag/channel like `latest`).
     Pull {
@@ -74,8 +72,23 @@ enum ReleaseAction {
         cache: CacheRef,
         repo: String,
         tag: Option<String>,
+    },
+    /// List all release repositories in a cache.
+    Repos {
+        cache: CacheRef,
         #[clap(long)]
-        json: bool,
+        q: Option<String>,
+        #[clap(long)]
+        limit: Option<u64>,
+        #[clap(long)]
+        offset: Option<u64>,
+    },
+    /// List semver-sorted release versions and channel pointers for OWNER/REPO.
+    Versions { cache: CacheRef, repo: String },
+    /// Manage mutable release channel refs (e.g. `latest`, `nightly`).
+    Ref {
+        #[clap(subcommand)]
+        action: ReleaseRefAction,
     },
     /// Delete a release asset (requires delete permission).
     Rm {
@@ -86,13 +99,38 @@ enum ReleaseAction {
     },
 }
 
-fn split_repo(repo: &str) -> Result<(&str, &str)> {
-    let (owner, name) = repo
-        .split_once('/')
-        .with_context(|| format!("repository must be OWNER/REPO, got {repo:?}"))?;
-    validate_safe_filename(owner, "repository owner")?;
-    validate_safe_filename(name, "repository name")?;
-    Ok((owner, name))
+#[derive(Debug, Subcommand)]
+enum ReleaseRefAction {
+    /// Set or update a mutable channel ref to point at a release tag.
+    Set {
+        cache: CacheRef,
+        repo: String,
+        channel: String,
+        target: String,
+    },
+    /// Delete a mutable channel ref.
+    Rm {
+        cache: CacheRef,
+        repo: String,
+        channel: String,
+    },
+    /// List mutable channel refs for a release repository.
+    Ls { cache: CacheRef, repo: String },
+}
+
+fn parse_repo_segments(repo: &str) -> Result<Vec<&str>> {
+    let trimmed = repo.trim_matches('/');
+    let parts: Vec<&str> = trimmed.split('/').collect();
+    if parts.len() < 2 {
+        bail!("repository must contain at least OWNER/REPO, got {repo:?}");
+    }
+    for seg in &parts {
+        validate_safe_filename(seg, "repository segment")?;
+        if *seg == "-" {
+            bail!("repository segment cannot be '-'");
+        }
+    }
+    Ok(parts)
 }
 
 fn verify_resolved_tag(requested_tag: &str, resolved_tag: &str, allow_channel: bool) -> Result<()> {
@@ -109,8 +147,7 @@ async fn register_veco_link(
     veco_url: &str,
     veco_token: Option<&str>,
     insecure_http: bool,
-    owner: &str,
-    repo: &str,
+    repo_segments: &[&str],
     asset: &Value,
 ) -> Result<()> {
     let mut url = validate_server_url(veco_url, insecure_http)?;
@@ -119,9 +156,13 @@ async fn register_veco_link(
             .path_segments_mut()
             .map_err(|_| anyhow::anyhow!("invalid Veco URL"))?;
         path.pop_if_empty();
-        for seg in [
-            "api", "v1", "veco", "repo", owner, repo, "-", "releases", "links",
-        ] {
+        for seg in ["api", "v1", "veco", "repo"] {
+            path.push(seg);
+        }
+        for seg in repo_segments {
+            path.push(seg);
+        }
+        for seg in ["-", "releases", "links"] {
             path.push(seg);
         }
     }
@@ -153,6 +194,7 @@ pub async fn run(opts: Opts) -> Result<()> {
     let sub = opts.command.as_release().unwrap();
     let config = Config::load_from(opts.config.as_deref())?;
     let server_override = opts.server.as_ref();
+    let as_json = opts.json;
 
     match &sub.command {
         ReleaseAction::Push {
@@ -167,9 +209,9 @@ pub async fn run(opts: Opts) -> Result<()> {
             veco_url,
             veco_token,
             insecure_http,
-            json: as_json,
         } => {
-            let (owner, repo_name) = split_repo(repo)?;
+            let repo_segs = parse_repo_segments(repo)?;
+            let repo_slug = repo_segs.join("/");
             let (_, server, cache_name) =
                 config.resolve_cache_with_overrides(cache, server_override)?;
             let api = ApiClient::from_server_config(server)?;
@@ -198,10 +240,10 @@ pub async fn run(opts: Opts) -> Result<()> {
                             &cache_name,
                             &json!({
                                 "sha256": sha256,
-                                "path": format!("releases/{owner}/{repo_name}/{tag}/{filename}"),
+                                "path": format!("releases/{repo_slug}/{tag}/{filename}"),
                                 "kind": "release",
                                 "content_type": ct,
-                                "repo": format!("{owner}/{repo_name}"),
+                                "repo": repo_slug,
                                 "ref": tag,
                                 "platform": platform,
                                 "immutable": true,
@@ -241,8 +283,7 @@ pub async fn run(opts: Opts) -> Result<()> {
                     }
                     api.put_release_asset(
                         &cache_name,
-                        owner,
-                        repo_name,
+                        &repo_segs,
                         tag,
                         &filename,
                         bytes,
@@ -257,8 +298,7 @@ pub async fn run(opts: Opts) -> Result<()> {
                         vurl,
                         veco_token.as_deref(),
                         *insecure_http,
-                        owner,
-                        repo_name,
+                        &repo_segs,
                         &asset,
                     )
                     .await?;
@@ -267,23 +307,23 @@ pub async fn run(opts: Opts) -> Result<()> {
             }
 
             if *latest {
-                api.set_release_ref(&cache_name, owner, repo_name, "latest", tag)
+                api.set_release_ref(&cache_name, &repo_segs, "latest", tag)
                     .await?;
             }
 
-            if *as_json {
+            if as_json {
                 println!("{}", serde_json::to_string_pretty(&results)?);
             } else {
                 for a in &results {
                     println!(
-                        "released {owner}/{repo_name}@{tag} {} ({} bytes, sha256={})",
+                        "released {repo_slug}@{tag} {} ({} bytes, sha256={})",
                         a["name"].as_str().unwrap_or("-"),
                         a["size"].as_i64().unwrap_or(0),
                         a["sha256"].as_str().unwrap_or("-"),
                     );
                 }
                 if *latest {
-                    println!("updated ref {owner}/{repo_name}:latest -> {tag}");
+                    println!("updated ref {repo_slug}:latest -> {tag}");
                 }
             }
         }
@@ -297,16 +337,18 @@ pub async fn run(opts: Opts) -> Result<()> {
             public_key,
             channel,
         } => {
-            let (owner, repo_name) = split_repo(repo)?;
+            let repo_segs = parse_repo_segments(repo)?;
+            let repo_slug = repo_segs.join("/");
             validate_safe_filename(tag, "tag")?;
             let (_, server, cache_name) =
                 config.resolve_cache_with_overrides(cache, server_override)?;
             let api = ApiClient::from_server_config(server)?;
             let should_verify = *verify || public_key.is_some();
 
-            let tag_info = api
-                .get_json_segments(&[cache_name.as_str(), "releases", owner, repo_name, tag])
-                .await?;
+            let mut tag_segs: Vec<&str> = vec![cache_name.as_str(), "releases"];
+            tag_segs.extend_from_slice(&repo_segs);
+            tag_segs.push(tag);
+            let tag_info = api.get_json_segments(&tag_segs).await?;
             let resolved_tag = tag_info["tag"].as_str().unwrap_or(tag).to_owned();
             validate_safe_filename(&resolved_tag, "resolved tag")?;
             if should_verify {
@@ -326,7 +368,7 @@ pub async fn run(opts: Opts) -> Result<()> {
                     .unwrap_or_default()
             };
             if names.is_empty() {
-                bail!("no assets found for {owner}/{repo_name}@{resolved_tag}");
+                bail!("no assets found for {repo_slug}@{resolved_tag}");
             }
             for name in &names {
                 validate_safe_filename(name, "release asset name")?;
@@ -347,16 +389,11 @@ pub async fn run(opts: Opts) -> Result<()> {
 
             let out_dir = output.clone().unwrap_or_else(|| PathBuf::from("."));
             for name in names {
-                let res = api
-                    .get_raw_segments(&[
-                        cache_name.as_str(),
-                        "releases",
-                        owner,
-                        repo_name,
-                        &resolved_tag,
-                        &name,
-                    ])
-                    .await?;
+                let mut asset_segs: Vec<&str> = vec![cache_name.as_str(), "releases"];
+                asset_segs.extend_from_slice(&repo_segs);
+                asset_segs.push(&resolved_tag);
+                asset_segs.push(&name);
+                let res = api.get_raw_segments(&asset_segs).await?;
                 let hdr_sha = res
                     .headers()
                     .get("x-checksum-sha256")
@@ -385,18 +422,12 @@ pub async fn run(opts: Opts) -> Result<()> {
                     bail!("BLAKE3 mismatch for {name}: expected {exp}, got {got_b3}");
                 }
                 if let Some(pk) = &pk {
-                    let meta = api
-                        .get_json_segments(&[
-                            cache_name.as_str(),
-                            "artifacts",
-                            "meta",
-                            "releases",
-                            owner,
-                            repo_name,
-                            &resolved_tag,
-                            &name,
-                        ])
-                        .await?;
+                    let mut meta_segs: Vec<&str> =
+                        vec![cache_name.as_str(), "artifacts", "meta", "releases"];
+                    meta_segs.extend_from_slice(&repo_segs);
+                    meta_segs.push(&resolved_tag);
+                    meta_segs.push(&name);
+                    let meta = api.get_json_segments(&meta_segs).await?;
                     let meta_sha = meta["sha256"]
                         .as_str()
                         .context("release metadata missing sha256")?;
@@ -427,8 +458,7 @@ pub async fn run(opts: Opts) -> Result<()> {
                         .map(str::to_owned)
                         .or(hdr_sig)
                         .context("missing release artifact signature")?;
-                    let canonical_path =
-                        format!("releases/{owner}/{repo_name}/{resolved_tag}/{name}");
+                    let canonical_path = format!("releases/{repo_slug}/{resolved_tag}/{name}");
                     verify_artifact_signature(
                         pk,
                         &sig,
@@ -446,34 +476,25 @@ pub async fn run(opts: Opts) -> Result<()> {
                 };
                 write_atomic(&dest, &bytes)?;
                 println!(
-                    "pulled {owner}/{repo_name}@{resolved_tag}/{name} -> {} ({} bytes{})",
+                    "pulled {repo_slug}@{resolved_tag}/{name} -> {} ({} bytes{})",
                     dest.display(),
                     bytes.len(),
                     if should_verify { ", verified" } else { "" }
                 );
             }
         }
-        ReleaseAction::Ls {
-            cache,
-            repo,
-            tag,
-            json: as_json,
-        } => {
-            let (owner, repo_name) = split_repo(repo)?;
+        ReleaseAction::Ls { cache, repo, tag } => {
+            let repo_segs = parse_repo_segments(repo)?;
             let (_, server, cache_name) =
                 config.resolve_cache_with_overrides(cache, server_override)?;
             let api = ApiClient::from_server_config(server)?;
-            let data = match tag {
-                Some(t) => {
-                    api.get_json_segments(&[cache_name.as_str(), "releases", owner, repo_name, t])
-                        .await?
-                }
-                None => {
-                    api.get_json_segments(&[cache_name.as_str(), "releases", owner, repo_name])
-                        .await?
-                }
-            };
-            if *as_json {
+            let mut segs: Vec<&str> = vec![cache_name.as_str(), "releases"];
+            segs.extend_from_slice(&repo_segs);
+            if let Some(t) = tag {
+                segs.push(t);
+            }
+            let data = api.get_json_segments(&segs).await?;
+            if as_json {
                 println!("{}", serde_json::to_string_pretty(&data)?);
             } else if let Some(assets) = data.get("assets").and_then(Value::as_array) {
                 for a in assets {
@@ -491,26 +512,176 @@ pub async fn run(opts: Opts) -> Result<()> {
                 }
             }
         }
+        ReleaseAction::Repos {
+            cache,
+            q,
+            limit,
+            offset,
+        } => {
+            let (_, server, cache_name) =
+                config.resolve_cache_with_overrides(cache, server_override)?;
+            let api = ApiClient::from_server_config(server)?;
+            let mut query: Vec<(&str, String)> = Vec::new();
+            if let Some(v) = q {
+                query.push(("q", v.clone()));
+            }
+            if let Some(v) = limit {
+                query.push(("limit", v.to_string()));
+            }
+            if let Some(v) = offset {
+                query.push(("offset", v.to_string()));
+            }
+            let pairs: Vec<(&str, &str)> = query.iter().map(|(k, v)| (*k, v.as_str())).collect();
+            let data = api
+                .get_json_segments_query(
+                    &["api", "v1", "caches", cache_name.as_str(), "releases"],
+                    &pairs,
+                )
+                .await?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&data)?);
+            } else if let Some(items) = data["items"].as_array() {
+                for item in items {
+                    println!(
+                        "{}\tlatest={}\tassets={}\tbytes={}\tdownloads={}",
+                        item["repo"].as_str().unwrap_or("-"),
+                        item["latest_version"].as_str().unwrap_or("-"),
+                        item["asset_count"].as_i64().unwrap_or(0),
+                        item["total_bytes"].as_i64().unwrap_or(0),
+                        item["total_downloads"].as_i64().unwrap_or(0),
+                    );
+                }
+            }
+        }
+        ReleaseAction::Versions { cache, repo } => {
+            let repo_segs = parse_repo_segments(repo)?;
+            let (_, server, cache_name) =
+                config.resolve_cache_with_overrides(cache, server_override)?;
+            let api = ApiClient::from_server_config(server)?;
+            let mut segs: Vec<&str> = vec!["api", "v1", "caches", cache_name.as_str(), "releases"];
+            segs.extend_from_slice(&repo_segs);
+            segs.push("versions");
+            let data = api.get_json_segments(&segs).await?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&data)?);
+            } else if let Some(versions) = data["versions"].as_array() {
+                for v in versions {
+                    let chans = v["channels"]
+                        .as_array()
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(Value::as_str)
+                                .collect::<Vec<_>>()
+                                .join(",")
+                        })
+                        .unwrap_or_default();
+                    println!(
+                        "{}\tassets={}\tbytes={}\tdownloads={}\tchannels={}",
+                        v["version"].as_str().unwrap_or("-"),
+                        v["asset_count"].as_u64().unwrap_or(0),
+                        v["total_bytes"].as_i64().unwrap_or(0),
+                        v["download_count"].as_i64().unwrap_or(0),
+                        if chans.is_empty() { "-" } else { &chans },
+                    );
+                }
+            }
+        }
+        ReleaseAction::Ref { action } => match action {
+            ReleaseRefAction::Set {
+                cache,
+                repo,
+                channel,
+                target,
+            } => {
+                let repo_segs = parse_repo_segments(repo)?;
+                let (_, server, cache_name) =
+                    config.resolve_cache_with_overrides(cache, server_override)?;
+                let api = ApiClient::from_server_config(server)?;
+                let data = api
+                    .set_release_ref(&cache_name, &repo_segs, channel, target)
+                    .await?;
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&data)?);
+                } else {
+                    println!("updated ref {repo}:{channel} -> {target}");
+                }
+            }
+            ReleaseRefAction::Rm {
+                cache,
+                repo,
+                channel,
+            } => {
+                let repo_segs = parse_repo_segments(repo)?;
+                let (_, server, cache_name) =
+                    config.resolve_cache_with_overrides(cache, server_override)?;
+                let api = ApiClient::from_server_config(server)?;
+                let mut segs: Vec<&str> = vec![cache_name.as_str(), "releases"];
+                segs.extend_from_slice(&repo_segs);
+                segs.extend(["-", "refs", channel.as_str()]);
+                api.delete_segments(&segs).await?;
+                if as_json {
+                    println!(
+                        "{}",
+                        json!({ "deleted": true, "repo": repo, "channel": channel })
+                    );
+                } else {
+                    println!("deleted ref {repo}:{channel}");
+                }
+            }
+            ReleaseRefAction::Ls { cache, repo } => {
+                let repo_segs = parse_repo_segments(repo)?;
+                let (_, server, cache_name) =
+                    config.resolve_cache_with_overrides(cache, server_override)?;
+                let api = ApiClient::from_server_config(server)?;
+                let mut segs: Vec<&str> = vec![cache_name.as_str(), "releases"];
+                segs.extend_from_slice(&repo_segs);
+                let data = api.get_json_segments(&segs).await?;
+                if as_json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "repo": data["repo"],
+                            "refs": data["refs"],
+                            "ref_details": data["ref_details"],
+                        }))?
+                    );
+                } else if let Some(details) = data["ref_details"].as_array() {
+                    for d in details {
+                        println!(
+                            "{}\t{}\tby={}\tat={}",
+                            d["channel"].as_str().unwrap_or("-"),
+                            d["target"].as_str().unwrap_or("-"),
+                            d["updated_by"].as_str().unwrap_or("-"),
+                            d["updated_at"].as_str().unwrap_or("-"),
+                        );
+                    }
+                }
+            }
+        },
         ReleaseAction::Rm {
             cache,
             repo,
             tag,
             asset,
         } => {
-            let (owner, repo_name) = split_repo(repo)?;
+            let repo_segs = parse_repo_segments(repo)?;
+            let repo_slug = repo_segs.join("/");
             let (_, server, cache_name) =
                 config.resolve_cache_with_overrides(cache, server_override)?;
             let api = ApiClient::from_server_config(server)?;
-            api.delete_segments(&[
-                cache_name.as_str(),
-                "releases",
-                owner,
-                repo_name,
-                tag,
-                asset,
-            ])
-            .await?;
-            println!("deleted {owner}/{repo_name}@{tag}/{asset}");
+            let mut segs: Vec<&str> = vec![cache_name.as_str(), "releases"];
+            segs.extend_from_slice(&repo_segs);
+            segs.push(tag);
+            segs.push(asset);
+            api.delete_segments(&segs).await?;
+            if as_json {
+                println!(
+                    "{}",
+                    json!({ "deleted": true, "repo": repo_slug, "tag": tag, "asset": asset })
+                );
+            } else {
+                println!("deleted {repo_slug}@{tag}/{asset}");
+            }
         }
     }
     Ok(())
@@ -529,5 +700,20 @@ mod tests {
         assert!(verify_resolved_tag("v2.0.0", "v1.0.0", false).is_err());
         assert!(verify_resolved_tag("latest", "../evil", false).is_err());
         assert!(verify_resolved_tag("latest", "a/b", false).is_err());
+    }
+
+    #[test]
+    fn parse_repo_segments_supports_nested_paths() {
+        assert_eq!(
+            parse_repo_segments("acme/app").unwrap(),
+            vec!["acme", "app"]
+        );
+        assert_eq!(
+            parse_repo_segments("acme/team/platform/svc").unwrap(),
+            vec!["acme", "team", "platform", "svc"]
+        );
+        assert!(parse_repo_segments("single").is_err());
+        assert!(parse_repo_segments("acme/-/svc").is_err());
+        assert!(parse_repo_segments("acme/../svc").is_err());
     }
 }

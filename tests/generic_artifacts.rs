@@ -220,7 +220,7 @@ audience = "bank"
 async fn migration_m20261210_000003_down_and_up() -> Result<()> {
     let db = Database::connect("sqlite::memory:").await?;
     Migrator::up(&db, None).await?;
-    Migrator::down(&db, Some(2)).await?;
+    Migrator::down(&db, Some(4)).await?;
     Migrator::up(&db, None).await?;
     Ok(())
 }
@@ -938,6 +938,7 @@ async fn cli_artifact_release_and_pin_e2e() -> Result<()> {
             "public",
             "main",
             "/nix/store/dddddddddddddddddddddddddddddddd-main",
+            "--allow-missing",
         ])
         .output()?;
     assert!(pin_set.status.success());
@@ -1646,7 +1647,7 @@ async fn release_ref_immutability_and_url_percent_encoding() -> Result<()> {
 async fn migration_m20261210_000004_backfills_oci_manifest_and_cache_blobs() -> Result<()> {
     let db = Database::connect("sqlite::memory:").await?;
     Migrator::up(&db, None).await?;
-    Migrator::down(&db, Some(1)).await?;
+    Migrator::down(&db, Some(3)).await?;
 
     let kp = NixKeypair::generate("mig")?;
     let now = Utc::now().to_rfc3339();

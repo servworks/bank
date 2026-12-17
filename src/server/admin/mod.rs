@@ -38,7 +38,7 @@ pub enum DbCommand {
     Migrate,
 }
 
-pub async fn run(config_path: Option<PathBuf>, command: AdminCommand) -> Result<()> {
+pub async fn run(config_path: Option<PathBuf>, json: bool, command: AdminCommand) -> Result<()> {
     if let AdminCommand::Token(TokenCmd {
         action: TokenAction::Keygen { alg, out },
     }) = command
@@ -49,11 +49,11 @@ pub async fn run(config_path: Option<PathBuf>, command: AdminCommand) -> Result<
     let config = config::load_config(config_path.as_deref(), false).await?;
 
     match command {
-        AdminCommand::Token(cmd) => token::run(config, cmd.action).await?,
+        AdminCommand::Token(cmd) => token::run(config, cmd.action, json).await?,
         AdminCommand::MakeToken(cmd) => make_token::run(config, cmd).await?,
-        AdminCommand::Cache(cmd) => inspect::run_cache(config, cmd).await?,
-        AdminCommand::Object(cmd) => inspect::run_object(config, cmd).await?,
-        AdminCommand::Stats(cmd) => inspect::run_stats(config, cmd).await?,
+        AdminCommand::Cache(cmd) => inspect::run_cache(config, cmd, json).await?,
+        AdminCommand::Object(cmd) => inspect::run_object(config, cmd, json).await?,
+        AdminCommand::Stats(cmd) => inspect::run_stats(config, cmd, json).await?,
         AdminCommand::Db {
             command: DbCommand::Migrate,
         } => run_migrations(config).await?,

@@ -18,16 +18,18 @@ enum PinAction {
     /// List all pins in a cache.
     List {
         cache: CacheRef,
+        /// Use normalized `/api/v1/caches/{cache}/pins` with resolved object sizes and broken-pin status.
         #[clap(long)]
-        json: bool,
+        detailed: bool,
     },
     /// Set or update a pin pointing to a `/nix/store/...` path.
     Set {
         cache: CacheRef,
         name: String,
         store_path: String,
+        /// Allow pinning a store path not yet uploaded to the cache.
         #[clap(long)]
-        json: bool,
+        allow_missing: bool,
     },
     /// Delete a pin (requires delete permission).
     Rm { cache: CacheRef, name: String },
@@ -37,23 +39,43 @@ pub async fn run(opts: Opts) -> Result<()> {
     let sub = opts.command.as_pin().unwrap();
     let config = Config::load_from(opts.config.as_deref())?;
     let server_override = opts.server.as_ref();
+    let as_json = opts.json;
 
     match &sub.command {
-        PinAction::List {
-            cache,
-            json: as_json,
-        } => {
+        PinAction::List { cache, detailed } => {
             let (_, server, cache_name) =
                 config.resolve_cache_with_overrides(cache, server_override)?;
             let api = ApiClient::from_server_config(server)?;
-            let data = api
-                .get_json_segments(&[cache_name.as_str(), "-", "pins"])
-                .await?;
-            if *as_json {
-                println!("{}", serde_json::to_string_pretty(&data)?);
-            } else if let Some(map) = data.as_object() {
-                for (name, rec) in map {
-                    println!("{name}\t{}", rec["storePath"].as_str().unwrap_or("-"));
+            if *detailed {
+                let data = api
+                    .get_json_segments(&["api", "v1", "caches", cache_name.as_str(), "pins"])
+                    .await?;
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&data)?);
+                } else if let Some(items) = data["items"].as_array() {
+                    for item in items {
+                        let broken = if item["broken"].as_bool().unwrap_or(false) {
+                            "\t[broken]"
+                        } else {
+                            ""
+                        };
+                        println!(
+                            "{}\t{}{broken}",
+                            item["name"].as_str().unwrap_or("-"),
+                            item["store_path"].as_str().unwrap_or("-"),
+                        );
+                    }
+                }
+            } else {
+                let data = api
+                    .get_json_segments(&[cache_name.as_str(), "-", "pins"])
+                    .await?;
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&data)?);
+                } else if let Some(map) = data.as_object() {
+                    for (name, rec) in map {
+                        println!("{name}\t{}", rec["storePath"].as_str().unwrap_or("-"));
+                    }
                 }
             }
         }
@@ -61,13 +83,15 @@ pub async fn run(opts: Opts) -> Result<()> {
             cache,
             name,
             store_path,
-            json: as_json,
+            allow_missing,
         } => {
             let (_, server, cache_name) =
                 config.resolve_cache_with_overrides(cache, server_override)?;
             let api = ApiClient::from_server_config(server)?;
-            let rec = api.set_pin(&cache_name, name, store_path).await?;
-            if *as_json {
+            let rec = api
+                .set_pin(&cache_name, name, store_path, *allow_missing)
+                .await?;
+            if as_json {
                 println!("{}", serde_json::to_string_pretty(&rec)?);
             } else {
                 println!("pinned {name} -> {store_path}");
@@ -79,7 +103,11 @@ pub async fn run(opts: Opts) -> Result<()> {
             let api = ApiClient::from_server_config(server)?;
             api.delete_segments(&[cache_name.as_str(), "-", "pins", name])
                 .await?;
-            println!("removed pin {name}");
+            if as_json {
+                println!("{}", serde_json::json!({ "deleted": true, "name": name }));
+            } else {
+                println!("removed pin {name}");
+            }
         }
     }
     Ok(())

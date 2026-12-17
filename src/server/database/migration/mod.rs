@@ -21,6 +21,8 @@ mod m20261210_000001_create_token_table;
 mod m20261210_000002_create_ssh_key_table;
 mod m20261210_000003_create_generic_artifacts_tables;
 mod m20261210_000004_create_cache_blob_and_manifest_blob;
+mod m20261217_000001_phase1_schema_extensions;
+mod m20261217_000002_cache_upstream;
 
 pub struct Migrator;
 
@@ -47,6 +49,8 @@ impl MigratorTrait for Migrator {
             Box::new(m20261210_000002_create_ssh_key_table::Migration),
             Box::new(m20261210_000003_create_generic_artifacts_tables::Migration),
             Box::new(m20261210_000004_create_cache_blob_and_manifest_blob::Migration),
+            Box::new(m20261217_000001_phase1_schema_extensions::Migration),
+            Box::new(m20261217_000002_cache_upstream::Migration),
         ]
     }
 }

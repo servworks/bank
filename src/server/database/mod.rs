@@ -10,7 +10,7 @@ use sea_orm::entity::Iterable as EnumIterable;
 use sea_orm::entity::prelude::*;
 use sea_orm::query::{JoinType, QueryOrder, QuerySelect, QueryTrait};
 use sea_orm::sea_query::{Expr, LockBehavior, LockType, Query, Value};
-use sea_orm::{ActiveValue::Set, ConnectionTrait, DatabaseConnection, ExprTrait, FromQueryResult};
+use sea_orm::{ConnectionTrait, DatabaseConnection, ExprTrait, FromQueryResult, Statement};
 use tokio::task;
 
 use crate::server::core::cache::CacheName;
@@ -423,17 +423,87 @@ impl BankDatabase for DatabaseConnection {
     async fn bump_object_last_accessed(&self, object_id: i64) -> ServerResult<()> {
         let now = Utc::now();
 
-        Object::update(object::ActiveModel {
-            id: Set(object_id),
-            last_accessed_at: Set(Some(now)),
-            ..Default::default()
-        })
-        .exec(self)
-        .await
-        .map_err(ServerError::database_error)?;
+        let _ = Object::update_many()
+            .col_expr(object::Column::LastAccessedAt, Expr::value(Some(now)))
+            .col_expr(
+                object::Column::DownloadCount,
+                Expr::col(object::Column::DownloadCount).add(1),
+            )
+            .filter(object::Column::Id.eq(object_id))
+            .exec(self)
+            .await;
 
         Ok(())
     }
+}
+
+/// Returns total logical bytes currently stored in a cache (Nix NARs + attached blobs).
+pub async fn cache_logical_bytes(db: &DatabaseConnection, cache_id: i64) -> ServerResult<i64> {
+    let backend = db.get_database_backend();
+    let nar_stmt = Statement::from_sql_and_values(
+        backend,
+        "SELECT COALESCE(CAST(SUM(n.nar_size) AS BIGINT), 0) AS total \
+         FROM object o INNER JOIN nar n ON o.nar_id = n.id WHERE o.cache_id = $1",
+        [cache_id.into()],
+    );
+    let nar_bytes = db
+        .query_one_raw(nar_stmt)
+        .await
+        .map_err(ServerError::database_error)?
+        .and_then(|r| r.try_get::<i64>("", "total").ok())
+        .unwrap_or(0);
+
+    let blob_stmt = Statement::from_sql_and_values(
+        backend,
+        "SELECT COALESCE(CAST(SUM(b.size) AS BIGINT), 0) AS total \
+         FROM cache_blob cb INNER JOIN blob b ON cb.blob_id = b.id WHERE cb.cache_id = $1",
+        [cache_id.into()],
+    );
+    let blob_bytes = db
+        .query_one_raw(blob_stmt)
+        .await
+        .map_err(ServerError::database_error)?
+        .and_then(|r| r.try_get::<i64>("", "total").ok())
+        .unwrap_or(0);
+
+    Ok(nar_bytes.saturating_add(blob_bytes))
+}
+
+/// Checks whether adding `incoming_bytes` to `cache` would exceed `cache.quota_bytes`.
+pub async fn check_cache_quota(
+    db: &DatabaseConnection,
+    cache: &CacheModel,
+    incoming_bytes: i64,
+) -> ServerResult<()> {
+    let Some(quota) = cache.quota_bytes else {
+        return Ok(());
+    };
+    let current = cache_logical_bytes(db, cache.id).await?;
+    let incoming = std::cmp::Ord::max(incoming_bytes, 0);
+    let projected = current.saturating_add(incoming);
+    if projected > quota || (incoming_bytes > 0 && current >= quota) {
+        return Err(ErrorKind::QuotaExceeded(format!(
+            "cache {:?} quota exceeded ({current} + {incoming} > {quota} bytes)",
+            cache.name
+        ))
+        .into());
+    }
+    Ok(())
+}
+
+/// Returns whether a blob is already attached to `cache_id`.
+pub async fn is_blob_attached_to_cache(
+    db: &DatabaseConnection,
+    cache_id: i64,
+    blob_id: i64,
+) -> ServerResult<bool> {
+    let found = CacheBlob::find()
+        .filter(cache_blob::Column::CacheId.eq(cache_id))
+        .filter(cache_blob::Column::BlobId.eq(blob_id))
+        .one(db)
+        .await
+        .map_err(ServerError::database_error)?;
+    Ok(found.is_some())
 }
 
 impl Deref for NarGuard {

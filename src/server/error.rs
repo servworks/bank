@@ -63,6 +63,9 @@ pub enum ErrorKind {
     /// Payload exceeds maximum allowed size: {0}
     PayloadTooLarge(String),
 
+    /// Storage quota exceeded: {0}
+    QuotaExceeded(String),
+
     /// Requested byte range is not satisfiable (total size {total}).
     RangeNotSatisfiable { total: u64 },
 
@@ -117,6 +120,20 @@ impl ServerError {
     pub fn set_discovery_permission(&mut self, perm: bool) {
         self.discovery_permission = perm;
     }
+
+    pub fn into_status_and_details(self) -> (StatusCode, &'static str, String) {
+        let kind = if self.discovery_permission {
+            self.kind
+        } else {
+            self.kind.into_no_discovery_permissions()
+        };
+        let sanitized = kind.into_clients();
+        (
+            sanitized.http_status_code(),
+            sanitized.name(),
+            sanitized.to_string(),
+        )
+    }
 }
 
 impl fmt::Display for ServerError {
@@ -134,6 +151,12 @@ impl From<ErrorKind> for ServerError {
             discovery_permission: true,
             context: SpanTrace::capture(),
         }
+    }
+}
+
+impl ServerError {
+    pub fn kind(&self) -> &ErrorKind {
+        &self.kind
     }
 }
 
@@ -208,6 +231,7 @@ impl ErrorKind {
             Self::Conflict(_) => "Conflict",
             Self::TooManyRequests(_) => "TooManyRequests",
             Self::PayloadTooLarge(_) => "PayloadTooLarge",
+            Self::QuotaExceeded(_) => "QuotaExceeded",
             Self::RangeNotSatisfiable { .. } => "RangeNotSatisfiable",
             Self::FeatureDisabled => "FeatureDisabled",
             Self::NoSuchCache => "NoSuchCache",
@@ -262,9 +286,10 @@ impl ErrorKind {
             Self::Conflict(_) => StatusCode::CONFLICT,
             Self::TooManyRequests(_) => StatusCode::TOO_MANY_REQUESTS,
             Self::PayloadTooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
+            Self::QuotaExceeded(_) => StatusCode::INSUFFICIENT_STORAGE,
             Self::RangeNotSatisfiable { .. } => StatusCode::RANGE_NOT_SATISFIABLE,
             Self::FeatureDisabled => StatusCode::NOT_FOUND,
-            Self::CacheAlreadyExists => StatusCode::BAD_REQUEST,
+            Self::CacheAlreadyExists => StatusCode::CONFLICT,
             Self::IncompleteNar => StatusCode::SERVICE_UNAVAILABLE,
             Self::ManifestSerializationError(_) => StatusCode::BAD_REQUEST,
             Self::RequestError(_) => StatusCode::BAD_REQUEST,

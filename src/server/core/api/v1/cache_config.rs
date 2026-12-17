@@ -31,6 +31,14 @@ pub struct CreateCacheRequest {
     /// The list serves as a hint to clients to avoid uploading
     /// store paths signed with such keys.
     pub upstream_cache_key_names: Vec<String>,
+
+    /// Optional retention period override for the cache.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retention_period: Option<RetentionPeriodConfig>,
+
+    /// Optional storage quota for the cache, in bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_bytes: Option<i64>,
 }
 
 /// Configuration of a cache.
@@ -95,6 +103,14 @@ pub struct CacheConfig {
     /// The retention period of the cache.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub retention_period: Option<RetentionPeriodConfig>,
+
+    /// Optional storage quota in bytes (`Some(None)` clears quota, `None` leaves unchanged).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "::serde_with::rust::double_option"
+    )]
+    pub quota_bytes: Option<Option<i64>>,
 }
 
 /// Configuaration of a keypair.
@@ -131,6 +147,7 @@ impl CacheConfig {
             priority: None,
             upstream_cache_key_names: None,
             retention_period: None,
+            quota_bytes: None,
         }
     }
 }

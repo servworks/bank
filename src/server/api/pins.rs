@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::server::blobs::validate_segment;
 use crate::server::core::cache::CacheName;
+use crate::server::database::entity::object::{self, Entity as Object};
 use crate::server::database::entity::pin::{self, Entity as Pin};
 use crate::server::error::{ErrorKind, ServerError, ServerResult};
 use crate::server::{RequestState, State};
@@ -37,10 +38,12 @@ pub fn get_router() -> Router {
         )
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Default)]
 struct PinQuery {
     #[serde(default)]
     cache: Option<CacheName>,
+    #[serde(default)]
+    allow_missing: Option<bool>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -231,6 +234,7 @@ async fn put_default_pin(
         Extension(state),
         Extension(req_state),
         Path((cache_name, name)),
+        Query(query),
         body,
     )
     .await
@@ -240,6 +244,7 @@ async fn put_cache_pin(
     Extension(state): Extension<State>,
     Extension(req_state): Extension<RequestState>,
     Path((cache_name, name)): Path<(CacheName, String)>,
+    Query(query): Query<PinQuery>,
     body: String,
 ) -> ServerResult<Json<PinRecord>> {
     validate_segment(&name, "pin name")?;
@@ -253,6 +258,19 @@ async fn put_cache_pin(
         })
         .await?;
     req_state.set_public_cache(cache.is_public);
+
+    if !query.allow_missing.unwrap_or(false) {
+        let exists = Object::find()
+            .filter(object::Column::CacheId.eq(cache.id))
+            .filter(object::Column::StorePath.eq(&store_path))
+            .one(db)
+            .await
+            .map_err(ServerError::database_error)?
+            .is_some();
+        if !exists {
+            return Err(ErrorKind::NoSuchObject.into());
+        }
+    }
 
     let now = Utc::now();
     let updated_by = req_state.auth.username().map(str::to_owned);

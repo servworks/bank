@@ -12,21 +12,21 @@ use axum::routing::{get, post, put};
 use chrono::{Duration as ChronoDuration, Utc};
 use sea_orm::entity::prelude::*;
 use sea_orm::sea_query::{Expr, LikeExpr, OnConflict};
-use sea_orm::{ActiveValue::Set, QueryOrder, QuerySelect};
+use sea_orm::{ActiveValue::Set, ExprTrait as _, QueryOrder, QuerySelect};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::server::blobs::{
     self, IngestOptions, attach_blob_to_cache, choose_compression, ingest_body,
     percent_encode_path_segment, serve_blob, sign_artifact, validate_artifact_path, validate_hex64,
-    validate_segment,
+    validate_segment, verify_artifact_signature,
 };
 use crate::server::core::cache::CacheName;
-use crate::server::database::BankDatabase;
 use crate::server::database::entity::artifact::{self, Entity as Artifact};
 use crate::server::database::entity::artifact_ref::{self, Entity as ArtifactRef};
 use crate::server::database::entity::blob::Entity as Blob;
 use crate::server::database::entity::cache::CacheModel;
+use crate::server::database::{BankDatabase, check_cache_quota, is_blob_attached_to_cache};
 use crate::server::error::{ErrorKind, ServerError, ServerResult};
 use crate::server::{RequestState, State};
 
@@ -40,7 +40,10 @@ pub fn get_router() -> Router {
                 .delete(delete_file),
         )
         .route("/{cache}/artifacts", get(list_artifacts))
-        .route("/{cache}/artifacts/meta/{*path}", get(get_artifact_meta))
+        .route(
+            "/{cache}/artifacts/meta/{*path}",
+            get(get_artifact_meta).patch(patch_artifact_meta),
+        )
         .route(
             "/{cache}/releases/{*rest}",
             get(handle_releases_get)
@@ -75,6 +78,12 @@ pub struct ArtifactResponse {
     pub created_by: Option<String>,
     pub created_at: String,
     pub url: String,
+    #[serde(default)]
+    pub download_count: i64,
+    #[serde(default)]
+    pub yanked: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub yank_reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub deduplicated: Option<bool>,
 }
@@ -124,6 +133,9 @@ fn build_response(
         created_by: row.created_by.clone(),
         created_at: row.created_at.to_rfc3339(),
         url: artifact_url(req_state, cache_name, &row.kind, &row.path),
+        download_count: row.download_count,
+        yanked: row.yanked,
+        yank_reason: row.yank_reason.clone(),
         deduplicated,
     }
 }
@@ -192,7 +204,7 @@ fn validate_metadata_json(raw: &str) -> ServerResult<String> {
     Ok(serialized)
 }
 
-fn escape_like_prefix(prefix: &str) -> String {
+pub(crate) fn escape_like_prefix(prefix: &str) -> String {
     let mut out = String::with_capacity(prefix.len() + 1);
     for ch in prefix.chars() {
         match ch {
@@ -207,7 +219,7 @@ fn escape_like_prefix(prefix: &str) -> String {
     out
 }
 
-fn validate_repo_segments(parts: &[&str]) -> ServerResult<String> {
+pub(crate) fn validate_repo_segments(parts: &[&str]) -> ServerResult<String> {
     if parts.len() < 2 {
         return Err(ErrorKind::RequestError(anyhow!(
             "repository path must contain at least owner/repo"
@@ -494,6 +506,11 @@ async fn put_file(
                 .map_err(|_| ErrorKind::RequestError(anyhow!("invalid Content-Length")))
         })
         .transpose()?;
+    if let Some(sz) = expected_size {
+        check_cache_quota(db, &cache, sz as i64).await?;
+    } else if cache.quota_bytes.is_some() {
+        check_cache_quota(db, &cache, 0).await?;
+    }
     let immutable = header_str(&headers, "x-bank-immutable")
         .is_some_and(|v| v.eq_ignore_ascii_case("true") || v == "1");
     let expires_at = header_str(&headers, "x-bank-ttl")
@@ -530,6 +547,9 @@ async fn put_file(
         },
     )
     .await?;
+    if !is_blob_attached_to_cache(db, cache.id, blob_guard.id).await? {
+        check_cache_quota(db, &cache, blob_guard.size).await?;
+    }
     let deduplicated = attach_blob_to_cache(db, cache.id, blob_guard.id).await?;
 
     let row = upsert_artifact_record(
@@ -599,13 +619,18 @@ async fn serve_artifact_by_path(
         .ok_or(ErrorKind::IncompleteNar)?;
 
     if *method == Method::GET {
-        let _ = Artifact::update(artifact::ActiveModel {
-            id: Set(row.id),
-            last_accessed_at: Set(Some(Utc::now())),
-            ..Default::default()
-        })
-        .exec(db)
-        .await;
+        let _ = Artifact::update_many()
+            .col_expr(
+                artifact::Column::LastAccessedAt,
+                Expr::value(Some(Utc::now())),
+            )
+            .col_expr(
+                artifact::Column::DownloadCount,
+                Expr::col(artifact::Column::DownloadCount).add(1),
+            )
+            .filter(artifact::Column::Id.eq(row.id))
+            .exec(db)
+            .await;
     }
 
     let mut extra = Vec::new();
@@ -730,6 +755,8 @@ struct ListArtifactsQuery {
     limit: Option<u64>,
     #[serde(default)]
     offset: Option<u64>,
+    #[serde(default)]
+    envelope: Option<bool>,
 }
 
 async fn list_artifacts(
@@ -737,7 +764,7 @@ async fn list_artifacts(
     Extension(req_state): Extension<RequestState>,
     Path(cache_name): Path<CacheName>,
     Query(query): Query<ListArtifactsQuery>,
-) -> ServerResult<Json<Vec<ArtifactResponse>>> {
+) -> ServerResult<Response> {
     let db = state.database().await?;
     let cache = req_state
         .auth
@@ -748,9 +775,15 @@ async fn list_artifacts(
         .await?;
     req_state.set_public_cache(cache.is_public);
 
-    let mut q = Artifact::find().filter(artifact::Column::CacheId.eq(cache.id));
+    let now = Utc::now();
+    let mut q = Artifact::find()
+        .filter(artifact::Column::CacheId.eq(cache.id))
+        .filter(
+            artifact::Column::ExpiresAt
+                .is_null()
+                .or(artifact::Column::ExpiresAt.gt(now)),
+        );
     if let Some(prefix) = &query.prefix {
-        use sea_orm::ExprTrait as _;
         let escaped = escape_like_prefix(prefix);
         q = q.filter(Expr::col(artifact::Column::Path).like(LikeExpr::new(escaped).escape('\\')));
     }
@@ -766,9 +799,17 @@ async fn list_artifacts(
     if let Some(platform) = &query.platform {
         q = q.filter(artifact::Column::Platform.eq(platform));
     }
-    let limit = query.limit.unwrap_or(100).min(1000);
+
+    let total = q
+        .clone()
+        .count(db)
+        .await
+        .map_err(ServerError::database_error)?;
+
+    let limit = std::cmp::Ord::min(query.limit.unwrap_or(100), 1000);
     let offset = query.offset.unwrap_or(0);
     let rows = q
+        .find_also_related(Blob)
         .order_by_asc(artifact::Column::Path)
         .limit(limit)
         .offset(offset)
@@ -776,23 +817,29 @@ async fn list_artifacts(
         .await
         .map_err(ServerError::database_error)?;
 
-    let now = Utc::now();
     let mut out = Vec::with_capacity(rows.len());
-    for row in rows {
-        if let Some(exp) = row.expires_at
-            && exp <= now
-        {
-            continue;
-        }
-        if let Some(blob) = Blob::find_by_id(row.blob_id)
-            .one(db)
-            .await
-            .map_err(ServerError::database_error)?
-        {
+    for (row, maybe_blob) in rows {
+        if let Some(blob) = maybe_blob {
             out.push(build_response(&req_state, &cache.name, &row, &blob, None));
         }
     }
-    Ok(Json(out))
+
+    let mut resp = if query.envelope.unwrap_or(false) {
+        Json(json!({
+            "items": out,
+            "total": total,
+            "limit": limit,
+            "offset": offset,
+        }))
+        .into_response()
+    } else {
+        Json(out).into_response()
+    };
+    if let Ok(hv) = HeaderValue::from_str(&total.to_string()) {
+        resp.headers_mut()
+            .insert(HeaderName::from_static("x-total-count"), hv);
+    }
+    Ok(resp)
 }
 
 async fn get_artifact_meta(
@@ -837,6 +884,226 @@ async fn get_artifact_meta(
         &req_state,
         &cache.name,
         &row,
+        &blob,
+        None,
+    )))
+}
+
+fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Deserialize::deserialize(deserializer).map(Some)
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct PatchArtifactMetaRequest {
+    #[serde(default)]
+    pub metadata_json: Option<String>,
+    #[serde(default)]
+    pub metadata: Option<Value>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub platform: Option<Option<String>>,
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub content_type: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub expires_at: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub ttl_secs: Option<Option<u64>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub ttl: Option<Option<String>>,
+    #[serde(default)]
+    pub immutable: Option<bool>,
+    #[serde(default)]
+    pub yanked: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub yank_reason: Option<Option<String>>,
+}
+
+pub(crate) async fn patch_artifact_meta(
+    Extension(state): Extension<State>,
+    Extension(req_state): Extension<RequestState>,
+    Path((cache_name, raw_path)): Path<(CacheName, String)>,
+    Json(payload): Json<PatchArtifactMetaRequest>,
+) -> ServerResult<Json<ArtifactResponse>> {
+    let path = raw_path.trim_start_matches('/').to_owned();
+    validate_artifact_path(&path)?;
+
+    let db = state.database().await?;
+    let is_admin = req_state.auth.is_admin();
+    let (cache, can_delete) = req_state
+        .auth
+        .auth_cache(db, &cache_name, |cache, permission| {
+            if !is_admin {
+                permission.require_push()?;
+            }
+            Ok((cache, is_admin || permission.delete))
+        })
+        .await?;
+    req_state.set_public_cache(cache.is_public);
+
+    let row = Artifact::find()
+        .filter(artifact::Column::CacheId.eq(cache.id))
+        .filter(artifact::Column::Path.eq(&path))
+        .one(db)
+        .await
+        .map_err(ServerError::database_error)?
+        .ok_or(ErrorKind::NoSuchArtifact)?;
+
+    if let Some(exp) = row.expires_at
+        && exp <= Utc::now()
+    {
+        return Err(ErrorKind::NoSuchArtifact.into());
+    }
+
+    let mut new_kind = row.kind.clone();
+    let mut new_content_type = row.content_type.clone();
+    let mut new_platform = row.platform.clone();
+    let mut new_metadata_json = row.metadata_json.clone();
+    let mut new_expires_at = row.expires_at;
+    let mut new_immutable = row.immutable;
+    let mut new_yanked = row.yanked;
+    let mut new_yank_reason = row.yank_reason.clone();
+
+    let mut content_identifying_changed = false;
+
+    if let Some(k) = payload.kind {
+        if k.is_empty() {
+            return Err(ErrorKind::RequestError(anyhow!("artifact kind must not be empty")).into());
+        }
+        validate_metadata_field(&k, MAX_KIND_BYTES, "kind")?;
+        if k != row.kind {
+            if (k == "release") != (row.kind == "release") {
+                return Err(ErrorKind::RequestError(anyhow!(
+                    "cannot change artifact kind between release and non-release"
+                ))
+                .into());
+            }
+            content_identifying_changed = true;
+            new_kind = k;
+        }
+    }
+
+    if let Some(ct) = payload.content_type {
+        validate_metadata_field(&ct, MAX_METADATA_FIELD_BYTES, "content_type")?;
+        if ct != row.content_type {
+            content_identifying_changed = true;
+            new_content_type = ct;
+        }
+    }
+
+    if let Some(plat_opt) = payload.platform {
+        if let Some(ref p) = plat_opt {
+            validate_metadata_field(p, MAX_METADATA_FIELD_BYTES, "platform")?;
+        }
+        if plat_opt != row.platform {
+            content_identifying_changed = true;
+            new_platform = plat_opt;
+        }
+    }
+
+    let unlocking_immutable = row.immutable && payload.immutable == Some(false);
+    if row.immutable && (content_identifying_changed || unlocking_immutable) && !can_delete {
+        return Err(ErrorKind::Conflict(format!(
+            "artifact {:?} is immutable; modifying content-identifying fields or unlocking requires delete or admin permission",
+            row.path
+        ))
+        .into());
+    }
+
+    if let Some(imm) = payload.immutable {
+        if row.kind == "release" && !imm {
+            return Err(ErrorKind::RequestError(anyhow!(
+                "release artifacts must remain immutable"
+            ))
+            .into());
+        }
+        new_immutable = imm;
+    }
+
+    if let Some(raw_json) = payload.metadata_json {
+        new_metadata_json = validate_metadata_json(&raw_json)?;
+    } else if let Some(val) = payload.metadata {
+        new_metadata_json = validate_metadata_json(&val.to_string())?;
+    }
+
+    if let Some(exp_opt) = payload.expires_at {
+        new_expires_at = match exp_opt {
+            None => None,
+            Some(ts) => Some(
+                chrono::DateTime::parse_from_rfc3339(&ts)
+                    .map_err(|e| {
+                        ErrorKind::RequestError(anyhow!("invalid expires_at RFC3339 {ts:?}: {e}"))
+                    })?
+                    .with_timezone(&Utc),
+            ),
+        };
+    } else if let Some(secs_opt) = payload.ttl_secs {
+        new_expires_at = match secs_opt {
+            None => None,
+            Some(secs) => {
+                let dur = i64::try_from(secs)
+                    .map(ChronoDuration::seconds)
+                    .map_err(|_| ErrorKind::RequestError(anyhow!("ttl_secs out of range")))?;
+                Some(Utc::now() + dur)
+            }
+        };
+    } else if let Some(ttl_opt) = payload.ttl {
+        new_expires_at = match ttl_opt {
+            None => None,
+            Some(raw_ttl) => Some(parse_ttl(&raw_ttl)?),
+        };
+    }
+
+    if let Some(y) = payload.yanked {
+        new_yanked = y;
+        if !y && payload.yank_reason.is_none() {
+            new_yank_reason = None;
+        }
+    }
+    if let Some(reason_opt) = payload.yank_reason {
+        if let Some(ref r) = reason_opt {
+            validate_metadata_field(r, MAX_METADATA_FIELD_BYTES, "yank_reason")?;
+        }
+        new_yank_reason = reason_opt;
+    }
+
+    Artifact::update_many()
+        .col_expr(artifact::Column::Kind, Expr::value(new_kind))
+        .col_expr(artifact::Column::ContentType, Expr::value(new_content_type))
+        .col_expr(artifact::Column::Platform, Expr::value(new_platform))
+        .col_expr(
+            artifact::Column::MetadataJson,
+            Expr::value(new_metadata_json),
+        )
+        .col_expr(artifact::Column::ExpiresAt, Expr::value(new_expires_at))
+        .col_expr(artifact::Column::Immutable, Expr::value(new_immutable))
+        .col_expr(artifact::Column::Yanked, Expr::value(new_yanked))
+        .col_expr(artifact::Column::YankReason, Expr::value(new_yank_reason))
+        .filter(artifact::Column::Id.eq(row.id))
+        .exec(db)
+        .await
+        .map_err(ServerError::database_error)?;
+
+    let updated = Artifact::find_by_id(row.id)
+        .one(db)
+        .await
+        .map_err(ServerError::database_error)?
+        .ok_or(ErrorKind::NoSuchArtifact)?;
+
+    let blob = Blob::find_by_id(updated.blob_id)
+        .one(db)
+        .await
+        .map_err(ServerError::database_error)?
+        .ok_or(ErrorKind::IncompleteNar)?;
+
+    Ok(Json(build_response(
+        &req_state,
+        &cache.name,
+        &updated,
         &blob,
         None,
     )))
@@ -898,6 +1165,15 @@ async fn handle_releases_delete(
     Path((cache_name, raw_rest)): Path<(CacheName, String)>,
 ) -> ServerResult<StatusCode> {
     let rest = raw_rest.trim_start_matches('/');
+    if let Some((repo_raw, channel)) = rest.rsplit_once("/-/refs/") {
+        if channel.contains('/') {
+            return Err(ErrorKind::NotFound.into());
+        }
+        let repo_parts: Vec<&str> = repo_raw.split('/').collect();
+        let repo_slug = validate_repo_segments(&repo_parts)?;
+        return delete_release_ref(state, req_state, cache_name, repo_slug, channel).await;
+    }
+
     let parts: Vec<&str> = rest.split('/').collect();
     if parts.len() < 4 {
         return Err(ErrorKind::NotFound.into());
@@ -1172,6 +1448,15 @@ async fn resolve_release_tag(
     Ok(tag_or_channel.to_owned())
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct ReleaseRefDetail {
+    pub channel: String,
+    pub target: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub updated_by: Option<String>,
+    pub updated_at: String,
+}
+
 #[derive(Debug, Serialize)]
 struct ReleaseAssetResponse {
     pub tag: String,
@@ -1185,13 +1470,44 @@ struct ReleaseAssetResponse {
     pub platform: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub signature: Option<String>,
+    pub verified: bool,
     pub immutable: bool,
+    pub download_count: i64,
+    pub yanked: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub yank_reason: Option<String>,
     pub created_at: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub deduplicated: Option<bool>,
 }
 
-fn to_release_asset(resp: ArtifactResponse, tag: &str, filename: &str) -> ReleaseAssetResponse {
+fn verify_release_signature(cache: &CacheModel, resp: &ArtifactResponse) -> bool {
+    let Some(sig) = resp.signature.as_deref() else {
+        return false;
+    };
+    let Ok(kp) = cache.keypair() else {
+        return false;
+    };
+    let pk = kp.export_public_key();
+    verify_artifact_signature(
+        &pk,
+        sig,
+        &cache.name,
+        &resp.path,
+        &resp.sha256,
+        &resp.blake3,
+        resp.size,
+    )
+    .is_ok()
+}
+
+fn to_release_asset(
+    cache: &CacheModel,
+    resp: ArtifactResponse,
+    tag: &str,
+    filename: &str,
+) -> ReleaseAssetResponse {
+    let verified = verify_release_signature(cache, &resp);
     ReleaseAssetResponse {
         tag: tag.to_owned(),
         name: filename.to_owned(),
@@ -1202,7 +1518,11 @@ fn to_release_asset(resp: ArtifactResponse, tag: &str, filename: &str) -> Releas
         content_type: resp.content_type,
         platform: resp.platform,
         signature: resp.signature,
+        verified,
         immutable: resp.immutable,
+        download_count: resp.download_count,
+        yanked: resp.yanked,
+        yank_reason: resp.yank_reason,
         created_at: resp.created_at,
         deduplicated: resp.deduplicated,
     }
@@ -1263,6 +1583,11 @@ async fn put_release_asset(
                 .map_err(|_| ErrorKind::RequestError(anyhow!("invalid Content-Length")))
         })
         .transpose()?;
+    if let Some(sz) = expected_size {
+        check_cache_quota(db, &cache, sz as i64).await?;
+    } else if cache.quota_bytes.is_some() {
+        check_cache_quota(db, &cache, 0).await?;
+    }
     let platform = header_str(&headers, "x-bank-platform").map(str::to_owned);
     let metadata_json = match header_str(&headers, "x-bank-metadata") {
         Some(raw) => validate_metadata_json(raw)?,
@@ -1288,6 +1613,9 @@ async fn put_release_asset(
         },
     )
     .await?;
+    if !is_blob_attached_to_cache(db, cache.id, blob_guard.id).await? {
+        check_cache_quota(db, &cache, blob_guard.size).await?;
+    }
     let deduplicated = attach_blob_to_cache(db, cache.id, blob_guard.id).await?;
 
     let row = upsert_artifact_record(
@@ -1319,7 +1647,7 @@ async fn put_release_asset(
     );
     Ok((
         StatusCode::CREATED,
-        Json(to_release_asset(base, &tag, &filename)),
+        Json(to_release_asset(&cache, base, &tag, &filename)),
     ))
 }
 
@@ -1422,33 +1750,30 @@ async fn list_repo_releases_for_cache(
         .filter(artifact::Column::CacheId.eq(cache.id))
         .filter(artifact::Column::Kind.eq("release"))
         .filter(artifact::Column::Repo.eq(repo_slug))
+        .find_also_related(Blob)
         .order_by_desc(artifact::Column::CreatedAt)
         .all(db)
         .await
         .map_err(ServerError::database_error)?;
 
     let mut releases: BTreeMap<String, Vec<ReleaseAssetResponse>> = BTreeMap::new();
-    for row in rows {
+    for (row, maybe_blob) in rows {
         let Some(tag) = row.git_ref.clone() else {
             continue;
         };
         let filename = row.path.rsplit('/').next().unwrap_or(&row.path).to_owned();
-        if let Some(blob) = Blob::find_by_id(row.blob_id)
-            .one(db)
-            .await
-            .map_err(ServerError::database_error)?
-        {
+        if let Some(blob) = maybe_blob {
             let base = build_response(req_state, &cache.name, &row, &blob, None);
             releases
                 .entry(tag.clone())
                 .or_default()
-                .push(to_release_asset(base, &tag, &filename));
+                .push(to_release_asset(cache, base, &tag, &filename));
         }
     }
 
     let ref_prefix = format!("releases/{repo_slug}/");
     let escaped_ref_prefix = escape_like_prefix(&ref_prefix);
-    let refs: BTreeMap<String, String> = {
+    let ref_rows = {
         use sea_orm::ExprTrait as _;
         ArtifactRef::find()
             .filter(artifact_ref::Column::CacheId.eq(cache.id))
@@ -1456,22 +1781,31 @@ async fn list_repo_releases_for_cache(
                 Expr::col(artifact_ref::Column::Name)
                     .like(LikeExpr::new(escaped_ref_prefix).escape('\\')),
             )
+            .order_by_asc(artifact_ref::Column::Name)
             .all(db)
             .await
             .map_err(ServerError::database_error)?
+    };
+    let mut refs: BTreeMap<String, String> = BTreeMap::new();
+    let mut ref_details: Vec<ReleaseRefDetail> = Vec::new();
+    for r in ref_rows {
+        if let Some(ch) = r.name.strip_prefix(&ref_prefix)
+            && !ch.contains('/')
+        {
+            refs.insert(ch.to_owned(), r.target.clone());
+            ref_details.push(ReleaseRefDetail {
+                channel: ch.to_owned(),
+                target: r.target,
+                updated_by: r.updated_by,
+                updated_at: r.updated_at.to_rfc3339(),
+            });
+        }
     }
-    .into_iter()
-    .filter_map(|r| {
-        r.name
-            .strip_prefix(&ref_prefix)
-            .filter(|ch| !ch.contains('/'))
-            .map(|ch| (ch.to_owned(), r.target))
-    })
-    .collect();
 
     Ok(Json(json!({
         "repo": repo_slug,
         "refs": refs,
+        "ref_details": ref_details,
         "releases": releases,
     })))
 }
@@ -1491,23 +1825,50 @@ async fn list_tag_releases_for_cache(
         .filter(artifact::Column::Kind.eq("release"))
         .filter(artifact::Column::Repo.eq(repo_slug))
         .filter(artifact::Column::GitRef.eq(&resolved_tag))
+        .find_also_related(Blob)
         .order_by_asc(artifact::Column::Path)
         .all(db)
         .await
         .map_err(ServerError::database_error)?;
 
     let mut assets = Vec::with_capacity(rows.len());
-    for row in rows {
+    for (row, maybe_blob) in rows {
         let filename = row.path.rsplit('/').next().unwrap_or(&row.path).to_owned();
-        if let Some(blob) = Blob::find_by_id(row.blob_id)
-            .one(db)
-            .await
-            .map_err(ServerError::database_error)?
-        {
+        if let Some(blob) = maybe_blob {
             let base = build_response(req_state, &cache.name, &row, &blob, None);
-            assets.push(to_release_asset(base, &resolved_tag, &filename));
+            assets.push(to_release_asset(cache, base, &resolved_tag, &filename));
         }
     }
+
+    let ref_prefix = format!("releases/{repo_slug}/");
+    let escaped_ref_prefix = escape_like_prefix(&ref_prefix);
+    let ref_details: Vec<ReleaseRefDetail> = {
+        use sea_orm::ExprTrait as _;
+        ArtifactRef::find()
+            .filter(artifact_ref::Column::CacheId.eq(cache.id))
+            .filter(artifact_ref::Column::Target.eq(&resolved_tag))
+            .filter(
+                Expr::col(artifact_ref::Column::Name)
+                    .like(LikeExpr::new(escaped_ref_prefix).escape('\\')),
+            )
+            .order_by_asc(artifact_ref::Column::Name)
+            .all(db)
+            .await
+            .map_err(ServerError::database_error)?
+    }
+    .into_iter()
+    .filter_map(|r| {
+        r.name
+            .strip_prefix(&ref_prefix)
+            .filter(|ch| !ch.contains('/'))
+            .map(|ch| ReleaseRefDetail {
+                channel: ch.to_owned(),
+                target: r.target,
+                updated_by: r.updated_by,
+                updated_at: r.updated_at.to_rfc3339(),
+            })
+    })
+    .collect();
 
     match format {
         Some("sha256sums") => {
@@ -1527,6 +1888,7 @@ async fn list_tag_releases_for_cache(
         _ => Ok(Json(json!({
             "repo": repo_slug,
             "tag": resolved_tag,
+            "ref_details": ref_details,
             "assets": assets,
         }))
         .into_response()),
@@ -1582,7 +1944,7 @@ async fn put_release_ref(
         cache_id: Set(cache.id),
         name: Set(ref_name),
         target: Set(payload.target.clone()),
-        updated_by: Set(updated_by),
+        updated_by: Set(updated_by.clone()),
         updated_at: Set(now),
         ..Default::default()
     })
@@ -1603,8 +1965,44 @@ async fn put_release_ref(
         "repo": repo_slug,
         "channel": channel,
         "target": payload.target,
+        "updated_by": updated_by,
         "updated_at": now.to_rfc3339(),
     })))
+}
+
+async fn delete_release_ref(
+    state: State,
+    req_state: RequestState,
+    cache_name: CacheName,
+    repo_slug: String,
+    channel: &str,
+) -> ServerResult<StatusCode> {
+    validate_segment(channel, "channel")?;
+
+    let db = state.database().await?;
+    let is_admin = req_state.auth.is_admin();
+    let cache = req_state
+        .auth
+        .auth_cache(db, &cache_name, |cache, permission| {
+            if !is_admin && !permission.delete && !permission.push {
+                permission.require_delete()?;
+            }
+            Ok(cache)
+        })
+        .await?;
+    req_state.set_public_cache(cache.is_public);
+
+    let ref_name = format!("releases/{repo_slug}/{channel}");
+    let res = ArtifactRef::delete_many()
+        .filter(artifact_ref::Column::CacheId.eq(cache.id))
+        .filter(artifact_ref::Column::Name.eq(&ref_name))
+        .exec(db)
+        .await
+        .map_err(ServerError::database_error)?;
+    if res.rows_affected == 0 {
+        return Err(ErrorKind::NoSuchArtifact.into());
+    }
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn get_release_ref(
@@ -1639,6 +2037,7 @@ async fn get_release_ref(
         "repo": repo_slug,
         "channel": channel,
         "target": row.target,
+        "updated_by": row.updated_by,
         "updated_at": row.updated_at.to_rfc3339(),
     })))
 }

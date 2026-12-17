@@ -11,8 +11,9 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use chrono::Utc;
 use sea_orm::ActiveValue::Set;
+use sea_orm::ExprTrait as _;
 use sea_orm::entity::prelude::*;
-use sea_orm::sea_query::OnConflict;
+use sea_orm::sea_query::{Expr, OnConflict};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -22,9 +23,9 @@ use crate::server::blobs::{
 };
 use crate::server::config::CompressionType;
 use crate::server::core::cache::CacheName;
-use crate::server::database::BankDatabase;
 use crate::server::database::entity::blob::{self, BlobState, Entity as Blob};
 use crate::server::database::entity::lfs_object::{self, Entity as LfsObject};
+use crate::server::database::{BankDatabase, check_cache_quota, is_blob_attached_to_cache};
 use crate::server::error::{ErrorKind, ServerError, ServerResult};
 use crate::server::{RequestState, State};
 
@@ -468,6 +469,9 @@ async fn put_lfs_object(
         },
     )
     .await?;
+    if !is_blob_attached_to_cache(db, cache.id, blob.id).await? {
+        check_cache_quota(db, &cache, blob.size).await?;
+    }
     let _ = attach_blob_to_cache(db, cache.id, blob.id).await?;
 
     ensure_lfs_link(
@@ -523,6 +527,17 @@ async fn get_lfs_object(
         .await
         .map_err(ServerError::database_error)?
         .ok_or(ErrorKind::IncompleteNar)?;
+
+    if method == Method::GET {
+        let _ = LfsObject::update_many()
+            .col_expr(
+                lfs_object::Column::DownloadCount,
+                Expr::col(lfs_object::Column::DownloadCount).add(1),
+            )
+            .filter(lfs_object::Column::Id.eq(rec.id))
+            .exec(db)
+            .await;
+    }
 
     let mut extra = Vec::new();
     if cache.is_public {

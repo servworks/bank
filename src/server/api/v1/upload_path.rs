@@ -49,7 +49,7 @@ use crate::server::database::entity::chunk::{self, ChunkState, Entity as Chunk};
 use crate::server::database::entity::chunkref::{self, Entity as ChunkRef};
 use crate::server::database::entity::nar::{self, Entity as Nar, NarState};
 use crate::server::database::entity::object::{self, Entity as Object, InsertExt};
-use crate::server::database::{BankDatabase, ChunkGuard, NarGuard};
+use crate::server::database::{BankDatabase, ChunkGuard, NarGuard, check_cache_quota};
 
 /// Number of chunks to upload to the storage backend at once.
 ///
@@ -214,6 +214,7 @@ pub(crate) async fn upload_path(
         .await?;
 
     validate_upload_info(&upload_info, &cache.store_dir)?;
+    check_cache_quota(database, &cache, upload_info.nar_size as i64).await?;
 
     let username = req_state.auth.username().map(str::to_string);
 
@@ -245,6 +246,47 @@ pub(crate) async fn upload_path(
     }
 
     upload_path_new(username, cache, upload_info, stream, database, &state).await
+}
+
+/// Ingests an in-memory verified NAR byte buffer into `cache` using the standard dedup/chunking path.
+pub(crate) async fn ingest_nar_bytes(
+    state: &State,
+    cache: cache::Model,
+    upload_info: UploadPathNarInfo,
+    nar_bytes: Vec<u8>,
+    username: Option<String>,
+) -> ServerResult<UploadPathResult> {
+    let database = state.database().await?;
+    validate_upload_info(&upload_info, &cache.store_dir)?;
+    check_cache_quota(database, &cache, upload_info.nar_size as i64).await?;
+
+    let cursor = Cursor::new(nar_bytes);
+    if let Some(existing_nar) = database.find_and_lock_nar(&upload_info.nar_hash).await? {
+        let missing_chunk = ChunkRef::find()
+            .filter(chunkref::Column::NarId.eq(existing_nar.id))
+            .filter(chunkref::Column::ChunkId.is_null())
+            .limit(1)
+            .one(database)
+            .await
+            .map_err(ServerError::database_error)?;
+
+        if missing_chunk.is_none() {
+            let Json(res) = upload_path_dedup(
+                username,
+                cache,
+                upload_info,
+                cursor,
+                database,
+                state,
+                existing_nar,
+            )
+            .await?;
+            return Ok(res);
+        }
+    }
+
+    let Json(res) = upload_path_new(username, cache, upload_info, cursor, database, state).await?;
+    Ok(res)
 }
 
 /// Uploads a path when there is already a matching NAR in the global cache.

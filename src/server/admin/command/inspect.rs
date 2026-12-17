@@ -2,12 +2,13 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use anyhow::{Result, anyhow, bail};
-use chrono::{DateTime, Duration, Utc};
+use chrono::{Duration, Utc};
 use clap::{Parser, Subcommand};
 use sea_orm::ActiveValue::Set;
 use sea_orm::sea_query::{Expr, OnConflict};
 use sea_orm::{
-    ColumnTrait, Database, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder,
+    ColumnTrait, ConnectionTrait, Database, DatabaseConnection, EntityTrait, PaginatorTrait,
+    QueryFilter, QueryOrder, Statement,
 };
 use serde::Serialize;
 
@@ -20,9 +21,9 @@ use crate::server::core::signing::NixKeypair;
 use crate::server::database::entity::{
     Json as DbJson,
     cache::{self, Entity as Cache},
-    chunk::{ChunkState, Entity as Chunk},
     nar::Entity as Nar,
     object::{self, Entity as Object},
+    pin::{self, Entity as Pin},
     upload_session::{self, Entity as UploadSession},
 };
 
@@ -35,10 +36,7 @@ pub struct CacheCmd {
 #[derive(Debug, Subcommand)]
 pub enum CacheAction {
     /// List active caches with public keys, object counts, and total NAR sizes.
-    List {
-        #[clap(long)]
-        json: bool,
-    },
+    List,
     /// Create a new binary cache with a generated signing keypair.
     Create {
         name: String,
@@ -50,8 +48,6 @@ pub enum CacheAction {
         priority: i32,
         #[clap(long = "upstream-cache-key-name")]
         upstream_cache_key_names: Vec<String>,
-        #[clap(long)]
-        json: bool,
     },
     /// Update configuration fields on an existing cache.
     Configure {
@@ -70,16 +66,12 @@ pub enum CacheAction {
         global_retention: bool,
         #[clap(long, default_value_t = false)]
         regenerate_keypair: bool,
-        #[clap(long)]
-        json: bool,
     },
     /// Delete an existing cache (soft-delete when configured, unless --hard is set).
     Destroy {
         name: String,
         #[clap(long, default_value_t = false)]
         hard: bool,
-        #[clap(long)]
-        json: bool,
     },
 }
 
@@ -96,35 +88,24 @@ pub enum ObjectAction {
         cache: String,
         #[clap(long)]
         search: Option<String>,
-        #[clap(long)]
-        json: bool,
     },
     /// Delete one store path from a cache.
-    Delete {
-        cache: String,
-        store_path: String,
-        #[clap(long)]
-        json: bool,
-    },
+    Delete { cache: String, store_path: String },
     /// Prune unpinned objects older than min-age-hours while preserving pinned closures.
     Prune {
         cache: String,
+        /// Optional legacy pins JSON file; defaults to reading Bank's database `pin` table.
         #[clap(long)]
-        pins_file: PathBuf,
+        pins_file: Option<PathBuf>,
         #[clap(long, default_value_t = 24)]
         min_age_hours: i64,
         #[clap(long)]
         dry_run: bool,
-        #[clap(long)]
-        json: bool,
     },
 }
 
 #[derive(Debug, Parser)]
-pub struct StatsCmd {
-    #[clap(long)]
-    pub json: bool,
-}
+pub struct StatsCmd {}
 
 #[derive(Serialize)]
 struct CacheInfo {
@@ -199,23 +180,61 @@ fn drv_name(path: &str) -> Option<&str> {
     base.split_once('-').map(|(_, rest)| rest)
 }
 
+async fn cache_object_aggregates(
+    db: &DatabaseConnection,
+    cache_id: Option<i64>,
+) -> Result<HashMap<i64, (usize, i64, Option<String>)>> {
+    let backend = db.get_database_backend();
+    let stmt = if let Some(cid) = cache_id {
+        Statement::from_sql_and_values(
+            backend,
+            "SELECT o.cache_id, COUNT(o.id) AS path_count, \
+             COALESCE(CAST(SUM(n.nar_size) AS BIGINT), 0) AS total_size_bytes, \
+             MAX(o.created_at) AS newest_push \
+             FROM object o LEFT JOIN nar n ON o.nar_id = n.id \
+             WHERE o.cache_id = $1 GROUP BY o.cache_id",
+            [cid.into()],
+        )
+    } else {
+        Statement::from_string(
+            backend,
+            "SELECT o.cache_id, COUNT(o.id) AS path_count, \
+             COALESCE(CAST(SUM(n.nar_size) AS BIGINT), 0) AS total_size_bytes, \
+             MAX(o.created_at) AS newest_push \
+             FROM object o LEFT JOIN nar n ON o.nar_id = n.id \
+             INNER JOIN cache c ON c.id = o.cache_id \
+             WHERE c.deleted_at IS NULL GROUP BY o.cache_id"
+                .to_owned(),
+        )
+    };
+    let rows = db.query_all_raw(stmt).await?;
+    let mut map = HashMap::new();
+    for r in rows {
+        let cid: i64 = r.try_get("", "cache_id")?;
+        let count: i64 = r.try_get("", "path_count").unwrap_or(0);
+        let size: i64 = r.try_get("", "total_size_bytes").unwrap_or(0);
+        let newest: Option<String> = r
+            .try_get::<Option<chrono::DateTime<Utc>>>("", "newest_push")
+            .ok()
+            .flatten()
+            .map(|t| t.to_rfc3339())
+            .or_else(|| {
+                r.try_get::<Option<String>>("", "newest_push")
+                    .ok()
+                    .flatten()
+            });
+        map.insert(cid, (count.max(0) as usize, size, newest));
+    }
+    Ok(map)
+}
+
 async fn list_caches_db(db: &DatabaseConnection) -> Result<Vec<CacheInfo>> {
     let caches = Cache::find()
         .filter(cache::Column::DeletedAt.is_null())
         .order_by_asc(cache::Column::Name)
         .all(db)
         .await?;
-    let objects = Object::find().find_also_related(Nar).all(db).await?;
-
-    let mut stats: HashMap<i64, (usize, i64, Option<DateTime<Utc>>)> = HashMap::new();
-    for (obj, nar) in objects {
-        let entry = stats.entry(obj.cache_id).or_insert((0, 0, None));
-        entry.0 += 1;
-        entry.1 += nar.map(|n| n.nar_size).unwrap_or(0);
-        if entry.2.map(|prev| obj.created_at > prev).unwrap_or(true) {
-            entry.2 = Some(obj.created_at);
-        }
-    }
+    let stats = cache_object_aggregates(db, None).await?;
 
     Ok(caches
         .into_iter()
@@ -224,8 +243,8 @@ async fn list_caches_db(db: &DatabaseConnection) -> Result<Vec<CacheInfo>> {
                 .keypair()
                 .map(|kp| kp.export_public_key())
                 .unwrap_or_default();
-            let (path_count, total_size_bytes, newest) =
-                stats.get(&c.id).copied().unwrap_or((0, 0, None));
+            let (path_count, total_size_bytes, newest_push) =
+                stats.get(&c.id).cloned().unwrap_or((0, 0, None));
             CacheInfo {
                 name: c.name,
                 public_key,
@@ -234,7 +253,7 @@ async fn list_caches_db(db: &DatabaseConnection) -> Result<Vec<CacheInfo>> {
                 store_dir: c.store_dir,
                 path_count,
                 total_size_bytes,
-                newest_push: newest.map(|t| t.to_rfc3339()),
+                newest_push,
             }
         })
         .collect())
@@ -357,6 +376,9 @@ async fn configure_cache_db(
         .keypair()
         .map(|kp| kp.export_public_key())
         .unwrap_or_default();
+    let agg = cache_object_aggregates(db, Some(updated.id)).await?;
+    let (path_count, total_size_bytes, newest_push) =
+        agg.get(&updated.id).cloned().unwrap_or((0, 0, None));
 
     Ok(CacheInfo {
         name: updated.name,
@@ -364,9 +386,9 @@ async fn configure_cache_db(
         is_public: updated.is_public,
         priority: updated.priority,
         store_dir: updated.store_dir,
-        path_count: 0,
-        total_size_bytes: 0,
-        newest_push: None,
+        path_count,
+        total_size_bytes,
+        newest_push,
     })
 }
 
@@ -424,10 +446,10 @@ async fn destroy_cache_db(
     })
 }
 
-pub async fn run_cache(config: Config, cmd: CacheCmd) -> Result<()> {
+pub async fn run_cache(config: Config, cmd: CacheCmd, json: bool) -> Result<()> {
     let db = connect(&config).await?;
     match cmd.action {
-        CacheAction::List { json } => {
+        CacheAction::List => {
             let out = list_caches_db(&db).await?;
             if json {
                 println!("{}", serde_json::to_string(&out)?);
@@ -449,7 +471,6 @@ pub async fn run_cache(config: Config, cmd: CacheCmd) -> Result<()> {
             store_dir,
             priority,
             upstream_cache_key_names,
-            json,
         } => {
             let info = create_cache_db(
                 &db,
@@ -480,7 +501,6 @@ pub async fn run_cache(config: Config, cmd: CacheCmd) -> Result<()> {
             retention_period,
             global_retention,
             regenerate_keypair,
-            json,
         } => {
             let info = configure_cache_db(
                 &db,
@@ -507,7 +527,7 @@ pub async fn run_cache(config: Config, cmd: CacheCmd) -> Result<()> {
                 );
             }
         }
-        CacheAction::Destroy { name, hard, json } => {
+        CacheAction::Destroy { name, hard } => {
             let soft = config.soft_delete_caches && !hard;
             let info = destroy_cache_db(&db, &name, soft).await?;
             if json {
@@ -685,13 +705,12 @@ async fn prune_objects_db(
     })
 }
 
-pub async fn run_object(config: Config, cmd: ObjectCmd) -> Result<()> {
+pub async fn run_object(config: Config, cmd: ObjectCmd, json: bool) -> Result<()> {
     let db = connect(&config).await?;
     match cmd.action {
         ObjectAction::List {
             cache: cache_name,
             search,
-            json,
         } => {
             let out = list_objects_db(&db, &cache_name, search.as_deref()).await?;
             if json {
@@ -705,7 +724,6 @@ pub async fn run_object(config: Config, cmd: ObjectCmd) -> Result<()> {
         ObjectAction::Delete {
             cache: cache_name,
             store_path,
-            json,
         } => {
             let info = delete_object_db(&db, &cache_name, &store_path).await?;
             if json {
@@ -719,21 +737,37 @@ pub async fn run_object(config: Config, cmd: ObjectCmd) -> Result<()> {
             pins_file,
             min_age_hours,
             dry_run,
-            json,
         } => {
-            let raw = std::fs::read_to_string(&pins_file)?;
-            let parsed: serde_json::Value = serde_json::from_str(&raw)?;
-            let pin_map = parsed
-                .as_object()
-                .ok_or_else(|| anyhow!("pins file must be a JSON object"))?;
-            let pinned_paths: HashSet<String> = pin_map
-                .values()
-                .filter_map(|v| {
-                    v.get("storePath")
-                        .and_then(|s| s.as_str())
-                        .map(str::to_owned)
-                })
-                .collect();
+            let pinned_paths: HashSet<String> = if let Some(path) = pins_file {
+                let raw = std::fs::read_to_string(&path)?;
+                let parsed: serde_json::Value = serde_json::from_str(&raw)?;
+                let pin_map = parsed
+                    .as_object()
+                    .ok_or_else(|| anyhow!("pins file must be a JSON object"))?;
+                pin_map
+                    .values()
+                    .filter_map(|v| {
+                        v.get("storePath")
+                            .or_else(|| v.get("store_path"))
+                            .and_then(|s| s.as_str())
+                            .map(str::to_owned)
+                    })
+                    .collect()
+            } else {
+                let c = Cache::find()
+                    .filter(cache::Column::Name.eq(&cache_name))
+                    .filter(cache::Column::DeletedAt.is_null())
+                    .one(&db)
+                    .await?
+                    .ok_or_else(|| anyhow!("no such cache: {cache_name}"))?;
+                Pin::find()
+                    .filter(pin::Column::CacheId.eq(c.id))
+                    .all(&db)
+                    .await?
+                    .into_iter()
+                    .map(|p| p.store_path)
+                    .collect()
+            };
             let info =
                 prune_objects_db(&db, &cache_name, &pinned_paths, min_age_hours, dry_run).await?;
             if json {
@@ -752,39 +786,98 @@ pub async fn run_object(config: Config, cmd: ObjectCmd) -> Result<()> {
 }
 
 async fn stats_db(db: &DatabaseConnection) -> Result<StatsInfo> {
-    let chunks = Chunk::find().all(db).await?;
-    let mut stored_bytes = 0i64;
-    let mut valid_chunks = 0usize;
-    let mut deleted_chunks = 0usize;
+    let backend = db.get_database_backend();
 
-    for ch in chunks {
-        if ch.state == ChunkState::Valid {
-            valid_chunks += 1;
-            stored_bytes += ch.file_size.unwrap_or(0);
-        } else if ch.state == ChunkState::Deleted {
-            deleted_chunks += 1;
-        }
-    }
-
-    let nars = Nar::find().all(db).await?;
-    let nar_count = nars.len();
-    let nar_size_bytes: i64 = nars.iter().map(|n| n.nar_size).sum();
-
-    let blobs = crate::server::database::entity::blob::Entity::find()
-        .all(db)
+    let chunk_row = db
+        .query_one_raw(Statement::from_string(
+            backend,
+            "SELECT \
+             COALESCE(CAST(SUM(CASE WHEN state = 'V' THEN COALESCE(file_size, 0) ELSE 0 END) AS BIGINT), 0) AS stored_bytes, \
+             COALESCE(CAST(SUM(CASE WHEN state = 'V' THEN 1 ELSE 0 END) AS BIGINT), 0) AS valid_chunks, \
+             COALESCE(CAST(SUM(CASE WHEN state = 'D' THEN 1 ELSE 0 END) AS BIGINT), 0) AS deleted_chunks \
+             FROM chunk"
+                .to_owned(),
+        ))
         .await?;
-    let blob_count = blobs.len();
-    let blob_size_bytes: i64 = blobs.iter().map(|b| b.size).sum();
+    let stored_bytes = chunk_row
+        .as_ref()
+        .and_then(|r| r.try_get::<i64>("", "stored_bytes").ok())
+        .unwrap_or(0);
+    let valid_chunks = chunk_row
+        .as_ref()
+        .and_then(|r| r.try_get::<i64>("", "valid_chunks").ok())
+        .unwrap_or(0)
+        .max(0) as usize;
+    let deleted_chunks = chunk_row
+        .as_ref()
+        .and_then(|r| r.try_get::<i64>("", "deleted_chunks").ok())
+        .unwrap_or(0)
+        .max(0) as usize;
+
+    let nar_row = db
+        .query_one_raw(Statement::from_string(
+            backend,
+            "SELECT COUNT(*) AS nar_count, \
+             COALESCE(CAST(SUM(nar_size) AS BIGINT), 0) AS nar_size_bytes FROM nar"
+                .to_owned(),
+        ))
+        .await?;
+    let nar_count = nar_row
+        .as_ref()
+        .and_then(|r| r.try_get::<i64>("", "nar_count").ok())
+        .unwrap_or(0)
+        .max(0) as usize;
+    let nar_size_bytes = nar_row
+        .as_ref()
+        .and_then(|r| r.try_get::<i64>("", "nar_size_bytes").ok())
+        .unwrap_or(0);
+
+    let blob_row = db
+        .query_one_raw(Statement::from_string(
+            backend,
+            "SELECT COUNT(*) AS blob_count, \
+             COALESCE(CAST(SUM(size) AS BIGINT), 0) AS blob_size_bytes FROM blob"
+                .to_owned(),
+        ))
+        .await?;
+    let blob_count = blob_row
+        .as_ref()
+        .and_then(|r| r.try_get::<i64>("", "blob_count").ok())
+        .unwrap_or(0)
+        .max(0) as usize;
+    let blob_size_bytes = blob_row
+        .as_ref()
+        .and_then(|r| r.try_get::<i64>("", "blob_size_bytes").ok())
+        .unwrap_or(0);
+
+    let active_caches = sea_orm::sea_query::Query::select()
+        .from(Cache)
+        .expr(Expr::col(cache::Column::Id))
+        .and_where(cache::Column::DeletedAt.is_null())
+        .to_owned();
     let artifact_count = crate::server::database::entity::artifact::Entity::find()
+        .filter(
+            crate::server::database::entity::artifact::Column::CacheId
+                .in_subquery(active_caches.clone()),
+        )
         .count(db)
         .await? as usize;
-    let pin_count = crate::server::database::entity::pin::Entity::find()
+    let pin_count = Pin::find()
+        .filter(pin::Column::CacheId.in_subquery(active_caches.clone()))
         .count(db)
         .await? as usize;
     let lfs_object_count = crate::server::database::entity::lfs_object::Entity::find()
+        .filter(
+            crate::server::database::entity::lfs_object::Column::CacheId
+                .in_subquery(active_caches.clone()),
+        )
         .count(db)
         .await? as usize;
     let oci_manifest_count = crate::server::database::entity::oci_manifest::Entity::find()
+        .filter(
+            crate::server::database::entity::oci_manifest::Column::CacheId
+                .in_subquery(active_caches),
+        )
         .count(db)
         .await? as usize;
 
@@ -803,10 +896,10 @@ async fn stats_db(db: &DatabaseConnection) -> Result<StatsInfo> {
     })
 }
 
-pub async fn run_stats(config: Config, cmd: StatsCmd) -> Result<()> {
+pub async fn run_stats(config: Config, _cmd: StatsCmd, json: bool) -> Result<()> {
     let db = connect(&config).await?;
     let info = stats_db(&db).await?;
-    if cmd.json {
+    if json {
         println!("{}", serde_json::to_string(&info)?);
     } else {
         println!(
@@ -1000,7 +1093,10 @@ mod tests {
         assert!(hard.deleted && !hard.soft_deleted);
         assert!(destroy_cache_db(&db, "ephemeral", false).await.is_err());
 
-        let chunk_after = Chunk::find_by_id(99).one(&db).await?.unwrap();
+        let chunk_after = crate::server::database::entity::chunk::Entity::find_by_id(99)
+            .one(&db)
+            .await?
+            .unwrap();
         assert_eq!(chunk_after.holders_count, 0);
 
         Ok(())
@@ -1033,8 +1129,17 @@ mod tests {
             &["cache", "destroy", "dev", "--json"],
             &["cache", "destroy", "dev", "--hard", "--json"],
         ];
+        #[derive(Parser)]
+        struct TestRoot {
+            #[clap(long, global = true)]
+            json: bool,
+            #[clap(flatten)]
+            cache: CacheCmd,
+        }
         for argv in cases {
-            CacheCmd::try_parse_from(*argv).unwrap_or_else(|e| panic!("failed on {argv:?}: {e}"));
+            let parsed = TestRoot::try_parse_from(*argv)
+                .unwrap_or_else(|e| panic!("failed on {argv:?}: {e}"));
+            let _ = (parsed.json, parsed.cache);
         }
     }
 }

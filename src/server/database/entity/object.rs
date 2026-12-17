@@ -10,6 +10,7 @@ use sea_orm::entity::prelude::*;
 use sea_orm::sea_query::OnConflict;
 
 use super::Json;
+use super::chunk::ChunkModel;
 use super::nar::NarModel;
 use crate::server::core::hash::Hash;
 use crate::server::error::{ServerError, ServerResult};
@@ -74,6 +75,9 @@ pub struct Model {
     /// This is a "username." Currently, it's set to the `sub` claim in
     /// the client's JWT.
     pub created_by: Option<String>,
+
+    /// Total download count for this cached object.
+    pub download_count: i64,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
@@ -117,19 +121,66 @@ impl InsertExt for Insert<ActiveModel> {
 impl Model {
     /// Converts this object to a NarInfo.
     pub fn to_nar_info(&self, nar: &NarModel) -> ServerResult<NarInfo> {
-        let nar_size = nar
+        self.to_nar_info_with_chunks(nar, &[])
+    }
+
+    /// Converts this object to a NarInfo, populating FileSize and FileHash from chunk metadata.
+    pub fn to_nar_info_with_chunks(
+        &self,
+        nar: &NarModel,
+        chunks: &[Option<ChunkModel>],
+    ) -> ServerResult<NarInfo> {
+        let nar_size: usize = nar
             .nar_size
             .try_into()
             .map_err(ServerError::database_error)?;
+        let compression = Compression::from_str(&nar.compression)?;
+        let nar_hash = Hash::from_typed(&nar.nar_hash)?;
+
+        let (file_hash, file_size) = if !chunks.is_empty() && chunks.iter().all(Option::is_some) {
+            let mut total_file_size: usize = 0;
+            let mut all_have_size = true;
+            for chunk in chunks.iter().flatten() {
+                if let Some(sz) = chunk.file_size
+                    && let Ok(u) = usize::try_from(sz)
+                {
+                    total_file_size = total_file_size.saturating_add(u);
+                } else {
+                    all_have_size = false;
+                }
+            }
+            let fh = if chunks.len() == 1 {
+                chunks[0]
+                    .as_ref()
+                    .and_then(|c| c.file_hash.as_deref())
+                    .and_then(|s| Hash::from_typed(s).ok())
+            } else if compression == Compression::None {
+                Some(nar_hash.clone())
+            } else {
+                None
+            };
+            let fs = if all_have_size {
+                Some(total_file_size)
+            } else if compression == Compression::None {
+                Some(nar_size)
+            } else {
+                None
+            };
+            (fh, fs)
+        } else if compression == Compression::None {
+            (Some(nar_hash.clone()), Some(nar_size))
+        } else {
+            (None, None)
+        };
 
         Ok(NarInfo {
             store_path: PathBuf::from(self.store_path.to_owned()),
             url: format!("nar/{}.nar", self.store_path_hash.as_str()),
 
-            compression: Compression::from_str(&nar.compression)?,
-            file_hash: None, // FIXME
-            file_size: None, // FIXME
-            nar_hash: Hash::from_typed(&nar.nar_hash)?,
+            compression,
+            file_hash,
+            file_size,
+            nar_hash,
             nar_size,
             system: self.system.to_owned(),
             references: self.references.0.to_owned(),

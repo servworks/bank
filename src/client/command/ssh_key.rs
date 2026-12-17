@@ -5,6 +5,7 @@ use clap::{Parser, Subcommand};
 
 use crate::client::api::ApiClient;
 use crate::client::cli::Opts;
+use crate::client::command::token::parse_cache_perm_specs;
 use crate::client::config::Config;
 
 /// Manage registered user SSH keys for `bank login --ssh`.
@@ -20,20 +21,17 @@ pub enum SshKeyAction {
     Add {
         name: String,
         pubkey_path: String,
+        /// Grant admin privileges to tokens issued from this SSH key (requires admin).
         #[clap(long)]
-        json: bool,
+        admin: bool,
+        /// Scoped cache permissions in `PATTERN:PERMS` form (e.g. `public:r,w`).
+        #[clap(long = "caches", value_name = "CACHE:PERMS")]
+        caches: Vec<String>,
     },
     /// List registered SSH keys.
-    List {
-        #[clap(long)]
-        json: bool,
-    },
+    List,
     /// Revoke a registered SSH key by ID.
-    Revoke {
-        id: String,
-        #[clap(long)]
-        json: bool,
-    },
+    Revoke { id: String },
 }
 
 pub async fn run(opts: Opts) -> Result<()> {
@@ -41,12 +39,14 @@ pub async fn run(opts: Opts) -> Result<()> {
     let config = Config::load_from(opts.config.as_deref())?;
     let (_, server) = config.resolve_server(opts.server.as_ref())?;
     let api = ApiClient::from_server_config(server)?;
+    let as_json = opts.json;
 
     match &sub.action {
         SshKeyAction::Add {
             name,
             pubkey_path,
-            json,
+            admin,
+            caches,
         } => {
             let public_key = if pubkey_path == "-" {
                 let mut buf = String::new();
@@ -62,8 +62,16 @@ pub async fn run(opts: Opts) -> Result<()> {
             if public_key.is_empty() {
                 bail!("SSH public key is empty");
             }
-            let created = api.add_ssh_key(name, &public_key).await?;
-            if *json {
+            let parsed_caches = if caches.is_empty() {
+                None
+            } else {
+                Some(parse_cache_perm_specs(caches)?)
+            };
+            let admin_opt = if *admin { Some(true) } else { None };
+            let created = api
+                .add_ssh_key_with_options(name, &public_key, admin_opt, parsed_caches)
+                .await?;
+            if as_json {
                 println!("{}", serde_json::to_string(&created)?);
             } else {
                 println!(
@@ -72,9 +80,9 @@ pub async fn run(opts: Opts) -> Result<()> {
                 );
             }
         }
-        SshKeyAction::List { json } => {
+        SshKeyAction::List => {
             let keys = api.list_ssh_keys().await?;
-            if *json {
+            if as_json {
                 println!("{}", serde_json::to_string(&keys)?);
             } else {
                 for k in keys {
@@ -85,9 +93,9 @@ pub async fn run(opts: Opts) -> Result<()> {
                 }
             }
         }
-        SshKeyAction::Revoke { id, json } => {
+        SshKeyAction::Revoke { id } => {
             api.revoke_ssh_key(id).await?;
-            if *json {
+            if as_json {
                 println!("{}", serde_json::json!({ "deleted": true, "id": id }));
             } else {
                 println!("revoked {id}");

@@ -25,6 +25,9 @@ pub struct Model {
     pub created_by: Option<String>,
     pub created_at: ChronoDateTimeUtc,
     pub last_accessed_at: Option<ChronoDateTimeUtc>,
+    pub download_count: i64,
+    pub yanked: bool,
+    pub yank_reason: Option<String>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
@@ -41,6 +44,18 @@ pub enum Relation {
         to = "super::blob::Column::Id"
     )]
     Blob,
+}
+
+impl Related<super::cache::Entity> for Entity {
+    fn to() -> RelationDef {
+        Relation::Cache.def()
+    }
+}
+
+impl Related<super::blob::Entity> for Entity {
+    fn to() -> RelationDef {
+        Relation::Blob.def()
+    }
 }
 
 impl ActiveModelBehavior for ActiveModel {}

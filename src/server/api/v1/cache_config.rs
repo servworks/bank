@@ -2,6 +2,7 @@
 
 use anyhow::anyhow;
 use axum::extract::{Extension, Json, Path};
+use axum::http::StatusCode;
 use chrono::Utc;
 use sea_orm::ActiveValue::Set;
 use sea_orm::sea_query::{Expr, OnConflict};
@@ -22,6 +23,32 @@ use crate::server::database::entity::upload_session::{self, Entity as UploadSess
 use crate::server::error::{ErrorKind, ServerError, ServerResult};
 use crate::server::{RequestState, State};
 
+fn cache_to_config(
+    req_state: &RequestState,
+    cache_name: &CacheName,
+    cache: &cache::Model,
+) -> ServerResult<CacheConfig> {
+    let public_key = cache.keypair()?.export_public_key();
+    let retention_period_config = if let Some(period) = cache.retention_period {
+        RetentionPeriodConfig::Period(period as u32)
+    } else {
+        RetentionPeriodConfig::Global
+    };
+
+    Ok(CacheConfig {
+        substituter_endpoint: Some(req_state.substituter_endpoint(cache_name.clone())?),
+        api_endpoint: Some(req_state.api_endpoint()?),
+        keypair: None,
+        public_key: Some(public_key),
+        is_public: Some(cache.is_public),
+        store_dir: Some(cache.store_dir.clone()),
+        priority: Some(cache.priority),
+        upstream_cache_key_names: Some(cache.upstream_cache_key_names.0.clone()),
+        retention_period: Some(retention_period_config),
+        quota_bytes: Some(cache.quota_bytes),
+    })
+}
+
 #[instrument(skip_all, fields(cache_name))]
 pub(crate) async fn get_cache_config(
     Extension(state): Extension<State>,
@@ -37,25 +64,7 @@ pub(crate) async fn get_cache_config(
         })
         .await?;
 
-    let public_key = cache.keypair()?.export_public_key();
-
-    let retention_period_config = if let Some(period) = cache.retention_period {
-        RetentionPeriodConfig::Period(period as u32)
-    } else {
-        RetentionPeriodConfig::Global
-    };
-
-    Ok(Json(CacheConfig {
-        substituter_endpoint: Some(req_state.substituter_endpoint(cache_name)?),
-        api_endpoint: Some(req_state.api_endpoint()?),
-        keypair: None,
-        public_key: Some(public_key),
-        is_public: Some(cache.is_public),
-        store_dir: Some(cache.store_dir),
-        priority: Some(cache.priority),
-        upstream_cache_key_names: Some(cache.upstream_cache_key_names.0),
-        retention_period: Some(retention_period_config),
-    }))
+    Ok(Json(cache_to_config(&req_state, &cache_name, &cache)?))
 }
 
 #[instrument(skip_all, fields(cache_name, payload))]
@@ -64,7 +73,7 @@ pub(crate) async fn configure_cache(
     Extension(req_state): Extension<RequestState>,
     Path(cache_name): Path<CacheName>,
     Json(payload): Json<CacheConfig>,
-) -> ServerResult<()> {
+) -> ServerResult<(StatusCode, Json<CacheConfig>)> {
     let database = state.database().await?;
     let (cache, permission) = req_state
         .auth
@@ -128,13 +137,29 @@ pub(crate) async fn configure_cache(
         modified = true;
     }
 
+    if let Some(quota_opt) = payload.quota_bytes {
+        permission.require_configure_cache_retention()?;
+        if let Some(q) = quota_opt
+            && q < 0
+        {
+            return Err(
+                ErrorKind::RequestError(anyhow!("quota_bytes must be non-negative")).into(),
+            );
+        }
+        update.quota_bytes = Set(quota_opt);
+        modified = true;
+    }
+
     if modified {
-        Cache::update(update)
+        let updated = Cache::update(update)
             .exec(database)
             .await
             .map_err(ServerError::database_error)?;
 
-        Ok(())
+        Ok((
+            StatusCode::OK,
+            Json(cache_to_config(&req_state, &cache_name, &updated)?),
+        ))
     } else {
         Err(ErrorKind::RequestError(anyhow!("No modifiable fields were set.")).into())
     }
@@ -209,9 +234,23 @@ pub(crate) async fn create_cache(
     Extension(req_state): Extension<RequestState>,
     Path(cache_name): Path<CacheName>,
     Json(payload): Json<CreateCacheRequest>,
-) -> ServerResult<()> {
+) -> ServerResult<(StatusCode, Json<CacheConfig>)> {
     let permission = req_state.auth.get_permission_for_cache(&cache_name, false);
     permission.require_create_cache()?;
+
+    let retention_period = match payload.retention_period {
+        None | Some(RetentionPeriodConfig::Global) => None,
+        Some(RetentionPeriodConfig::Period(period)) => Some(
+            period
+                .try_into()
+                .map_err(|_| ErrorKind::RequestError(anyhow!("Invalid retention period")))?,
+        ),
+    };
+    if let Some(q) = payload.quota_bytes
+        && q < 0
+    {
+        return Err(ErrorKind::RequestError(anyhow!("quota_bytes must be non-negative")).into());
+    }
 
     let database = state.database().await?;
 
@@ -228,6 +267,8 @@ pub(crate) async fn create_cache(
         priority: Set(payload.priority),
         upstream_cache_key_names: Set(DbJson(payload.upstream_cache_key_names)),
         created_at: Set(Utc::now()),
+        retention_period: Set(retention_period),
+        quota_bytes: Set(payload.quota_bytes),
         ..Default::default()
     })
     .on_conflict(
@@ -240,9 +281,17 @@ pub(crate) async fn create_cache(
     .map_err(ServerError::database_error)?;
 
     if num_inserted == 0 {
-        // The cache already exists
         Err(ErrorKind::CacheAlreadyExists.into())
     } else {
-        Ok(())
+        let created = Cache::find()
+            .filter(cache::Column::Name.eq(cache_name.as_str()))
+            .one(database)
+            .await
+            .map_err(ServerError::database_error)?
+            .ok_or(ErrorKind::NoSuchCache)?;
+        Ok((
+            StatusCode::CREATED,
+            Json(cache_to_config(&req_state, &cache_name, &created)?),
+        ))
     }
 }

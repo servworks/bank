@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use clap::Parser;
 use humantime::Duration;
@@ -6,6 +6,7 @@ use sea_orm::Database;
 
 use crate::server::access::Token;
 use crate::server::admin::command::token::{KeyAlgArg, record_token_in_db};
+use crate::server::api::v1::auth::serialize_token_permissions;
 use crate::server::config::Config;
 use crate::server::core::cache::CacheNamePattern;
 
@@ -102,25 +103,31 @@ pub async fn run(config: Config, sub: MakeToken) -> Result<()> {
             )?
         );
     } else {
-        let (encoded_token, _) = resolved.keys.sign(
+        let (encoded_token, alg) = resolved.keys.sign(
             &token,
             sub.alg.map(Into::into),
             resolved.issuer.as_deref(),
             resolved.audiences.as_ref(),
         )?;
 
-        if let Ok(db) = Database::connect(&config.database.url).await
-            && let Some(jti) = token.jti()
-        {
+        let db = Database::connect(&config.database.url)
+            .await
+            .context("failed to connect to database")?;
+        if let Some(jti) = token.jti() {
             let expires_at = DateTime::from_timestamp(token.expires_at_unix(), 0);
-            let _ = record_token_in_db(
+            let permissions_json = serialize_token_permissions(token.is_admin(), token.caches());
+            record_token_in_db(
                 &db,
                 jti.to_string(),
                 sub.sub.clone(),
                 sub.sub.clone(),
                 expires_at,
+                Some(permissions_json),
+                Some(alg.to_string()),
+                Some("admin-cli".to_string()),
             )
-            .await;
+            .await
+            .context("failed to record token in database")?;
         }
 
         println!("{encoded_token}");

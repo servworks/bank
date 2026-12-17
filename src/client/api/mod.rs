@@ -9,6 +9,7 @@ use futures::{
     future,
     stream::{self, StreamExt, TryStream, TryStreamExt},
 };
+use indexmap::IndexMap;
 use reqwest::{
     Body, Client as HttpClient, Response, StatusCode, Url,
     header::{AUTHORIZATION, HeaderMap, HeaderValue, USER_AGENT},
@@ -28,8 +29,9 @@ use crate::server::core::api::v1::get_missing_paths::{
 use crate::server::core::api::v1::upload_path::{
     BANK_NAR_INFO, BANK_NAR_INFO_PREAMBLE_SIZE, UploadPathNarInfo, UploadPathResult,
 };
-use crate::server::core::cache::CacheName;
+use crate::server::core::cache::{CacheName, CacheNamePattern};
 use crate::server::core::nix_store::StorePathHash;
+use crate::server::token::pq::ServworksBankCachePerm;
 
 const BANK_USER_AGENT: &str = formatcp!("Bank/{} ({})", env!("CARGO_PKG_NAME"), BANK_DISTRIBUTOR);
 const NAR_INFO_PREAMBLE_THRESHOLD: usize = 4 * 1024;
@@ -164,13 +166,27 @@ impl ApiClient {
 
     /// Registers a user SSH public key.
     pub async fn add_ssh_key(&self, name: &str, public_key: &str) -> Result<SshKeyResponse> {
+        self.add_ssh_key_with_options(name, public_key, None, None)
+            .await
+    }
+
+    /// Registers an SSH public key with optional admin flag and scoped cache permissions.
+    pub async fn add_ssh_key_with_options(
+        &self,
+        name: &str,
+        public_key: &str,
+        admin: Option<bool>,
+        caches: Option<IndexMap<CacheNamePattern, ServworksBankCachePerm>>,
+    ) -> Result<SshKeyResponse> {
         let endpoint = self.endpoint.join("api/v1/auth/ssh-keys")?;
-        let res = self
-            .client
-            .post(endpoint)
-            .json(&serde_json::json!({ "name": name, "public_key": public_key }))
-            .send()
-            .await?;
+        let mut payload = serde_json::json!({ "name": name, "public_key": public_key });
+        if let Some(a) = admin {
+            payload["admin"] = serde_json::json!(a);
+        }
+        if let Some(c) = caches {
+            payload["caches"] = serde_json::to_value(c)?;
+        }
+        let res = self.client.post(endpoint).json(&payload).send().await?;
         if res.status().is_success() {
             Ok(res.json().await?)
         } else {
@@ -558,21 +574,79 @@ impl ApiClient {
         }
     }
 
-    /// Uploads a release asset via `PUT /{cache}/releases/{owner}/{repo}/{tag}/{filename}`.
+    /// Sends an authenticated DELETE with query parameters.
+    pub async fn delete_segments_query(
+        &self,
+        segments: &[&str],
+        query: &[(&str, &str)],
+    ) -> Result<serde_json::Value> {
+        let endpoint = self.url_with_segments_and_query(segments, query)?;
+        let res = self.client.delete(endpoint).send().await?;
+        if res.status().is_success() {
+            let text = res.text().await?;
+            if text.trim().is_empty() {
+                Ok(serde_json::json!({ "deleted": true }))
+            } else {
+                Ok(serde_json::from_str(&text)
+                    .unwrap_or_else(|_| serde_json::json!({ "deleted": true })))
+            }
+        } else {
+            Err(ApiError::try_from_response(res).await?.into())
+        }
+    }
+
+    /// Sends an authenticated POST with a JSON body to safely pushed path segments.
+    pub async fn post_json_segments(
+        &self,
+        segments: &[&str],
+        body: &serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        let endpoint = self.url_with_segments(segments)?;
+        let res = self.client.post(endpoint).json(body).send().await?;
+        if res.status().is_success() {
+            let text = res.text().await?;
+            if text.trim().is_empty() {
+                Ok(serde_json::json!({ "ok": true }))
+            } else {
+                Ok(serde_json::from_str(&text)?)
+            }
+        } else {
+            Err(ApiError::try_from_response(res).await?.into())
+        }
+    }
+
+    /// Sends an authenticated PATCH with a JSON body to safely pushed path segments.
+    pub async fn patch_json_segments(
+        &self,
+        segments: &[&str],
+        body: &serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        let endpoint = self.url_with_segments(segments)?;
+        let res = self.client.patch(endpoint).json(body).send().await?;
+        if res.status().is_success() {
+            Ok(res.json().await?)
+        } else {
+            Err(ApiError::try_from_response(res).await?.into())
+        }
+    }
+
+    /// Uploads a release asset via `PUT /{cache}/releases/{repo...}/{tag}/{filename}`.
     #[allow(clippy::too_many_arguments)]
     pub async fn put_release_asset(
         &self,
         cache: &CacheName,
-        owner: &str,
-        repo: &str,
+        repo_segments: &[&str],
         tag: &str,
         filename: &str,
         bytes: Vec<u8>,
         headers: HeaderMap,
         replace: bool,
     ) -> Result<serde_json::Value> {
-        let mut endpoint =
-            self.url_with_segments(&[cache.as_str(), "releases", owner, repo, tag, filename])?;
+        let mut segs: Vec<&str> = vec![cache.as_str(), "releases"];
+        segs.extend_from_slice(repo_segments);
+        segs.push(tag);
+        segs.push(filename);
+        let mut endpoint = self.url_with_segments(&segs)?;
         if replace {
             endpoint.query_pairs_mut().append_pair("replace", "true");
         }
@@ -590,24 +664,20 @@ impl ApiClient {
         }
     }
 
-    /// Updates a mutable release channel ref (`PUT /{cache}/releases/{owner}/{repo}/-/refs/{channel}`).
+    /// Updates a mutable release channel ref (`PUT /{cache}/releases/{repo...}/-/refs/{channel}`).
     pub async fn set_release_ref(
         &self,
         cache: &CacheName,
-        owner: &str,
-        repo: &str,
+        repo_segments: &[&str],
         channel: &str,
         target: &str,
     ) -> Result<serde_json::Value> {
-        let endpoint = self.url_with_segments(&[
-            cache.as_str(),
-            "releases",
-            owner,
-            repo,
-            "-",
-            "refs",
-            channel,
-        ])?;
+        let mut segs: Vec<&str> = vec![cache.as_str(), "releases"];
+        segs.extend_from_slice(repo_segments);
+        segs.push("-");
+        segs.push("refs");
+        segs.push(channel);
+        let endpoint = self.url_with_segments(&segs)?;
         let res = self
             .client
             .put(endpoint)
@@ -627,14 +697,33 @@ impl ApiClient {
         cache: &CacheName,
         name: &str,
         store_path: &str,
+        allow_missing: bool,
     ) -> Result<serde_json::Value> {
-        let endpoint = self.url_with_segments(&[cache.as_str(), "-", "pins", name])?;
+        let endpoint = if allow_missing {
+            self.url_with_segments_and_query(
+                &[cache.as_str(), "-", "pins", name],
+                &[("allow_missing", "true")],
+            )?
+        } else {
+            self.url_with_segments(&[cache.as_str(), "-", "pins", name])?
+        };
         let res = self
             .client
             .put(endpoint)
             .body(store_path.to_owned())
             .send()
             .await?;
+        if res.status().is_success() {
+            Ok(res.json().await?)
+        } else {
+            Err(ApiError::try_from_response(res).await?.into())
+        }
+    }
+
+    /// Fetches the OpenAPI 3.1 schema (`GET /api/v1/schema`).
+    pub async fn get_schema(&self) -> Result<serde_json::Value> {
+        let endpoint = self.url_with_segments(&["api", "v1", "schema"])?;
+        let res = self.client.get(endpoint).send().await?;
         if res.status().is_success() {
             Ok(res.json().await?)
         } else {

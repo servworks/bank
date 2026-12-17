@@ -39,6 +39,35 @@ use crate::server::{RequestState, State};
 
 pub use oath::token::{TokenExchangeResponse, WhoamiResponse};
 
+#[derive(Debug, Serialize, Deserialize)]
+pub struct BankWhoamiResponse {
+    pub sub: String,
+    pub admin: bool,
+    pub auth_method: String,
+    pub service: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub jti: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exp: Option<i64>,
+    pub caches: IndexMap<CacheNamePattern, ServworksBankCachePerm>,
+}
+
+/// Serializes token permissions (`admin` + `caches`) for persistence in `token.permissions_json`.
+pub fn serialize_token_permissions(
+    admin: bool,
+    caches: &IndexMap<CacheNamePattern, CachePermission>,
+) -> String {
+    let serv_caches: IndexMap<CacheNamePattern, ServworksBankCachePerm> = caches
+        .iter()
+        .map(|(pat, perm)| (pat.clone(), ServworksBankCachePerm::from(perm)))
+        .collect();
+    serde_json::to_string(&json!({
+        "admin": admin,
+        "caches": serv_caches,
+    }))
+    .unwrap_or_else(|_| "{}".to_owned())
+}
+
 const DEFAULT_LOGIN_TOKEN_DAYS: i64 = 30;
 const SERVICE_NAME: &str = "bank";
 const MAX_REVOCATION_BODY_BYTES: usize = 64 * 1024;
@@ -108,6 +137,7 @@ pub struct SshVerifyRequest {
     pub signature: String,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn mint_and_record_token(
     state: &State,
     db: &DatabaseConnection,
@@ -116,6 +146,7 @@ async fn mint_and_record_token(
     admin: bool,
     caches: IndexMap<CacheNamePattern, CachePermission>,
     max_exp: Option<i64>,
+    created_by: Option<String>,
 ) -> ServerResult<TokenExchangeResponse> {
     let now = Utc::now();
     let default_exp = now + ChronoDuration::days(DEFAULT_LOGIN_TOKEN_DAYS);
@@ -128,6 +159,7 @@ async fn mint_and_record_token(
     } else {
         default_exp
     };
+    let permissions_json = serialize_token_permissions(admin, &caches);
     let mut token = Token::new(sub.clone(), &exp);
     token.set_admin(admin);
     for (pat, perm) in caches {
@@ -156,6 +188,10 @@ async fn mint_and_record_token(
         expires_at: Set(expires_at_dt),
         revoked: Set(false),
         created_at: Set(Utc::now()),
+        permissions_json: Set(Some(permissions_json)),
+        alg: Set(Some(alg.to_string())),
+        created_by: Set(created_by),
+        last_used_at: Set(None),
     })
     .exec(db)
     .await
@@ -172,7 +208,7 @@ async fn mint_and_record_token(
 
 async fn whoami(
     Extension(req_state): Extension<RequestState>,
-) -> ServerResult<Json<WhoamiResponse>> {
+) -> ServerResult<Json<BankWhoamiResponse>> {
     let token = req_state.auth.token().ok_or(ErrorKind::Unauthorized)?;
     let method = req_state
         .auth
@@ -180,11 +216,24 @@ async fn whoami(
         .ok_or(ErrorKind::Unauthorized)?;
     let sub = token.sub().ok_or(ErrorKind::Unauthorized)?;
 
-    Ok(Json(WhoamiResponse {
+    let caches: IndexMap<CacheNamePattern, ServworksBankCachePerm> = token
+        .caches()
+        .iter()
+        .map(|(pat, perm)| (pat.clone(), ServworksBankCachePerm::from(perm)))
+        .collect();
+    let exp = match method {
+        AuthMethod::Jwt => Some(token.expires_at_unix()),
+        AuthMethod::Proxy => None,
+    };
+
+    Ok(Json(BankWhoamiResponse {
         sub: sub.to_string(),
         admin: token.is_admin(),
         auth_method: method.as_str().to_string(),
         service: SERVICE_NAME.to_string(),
+        jti: token.jti().map(str::to_owned),
+        exp,
+        caches,
     }))
 }
 
@@ -253,6 +302,7 @@ async fn cli_exchange(
         .ok_or(ErrorKind::Unauthorized)?;
 
     let db = state.database().await?;
+    let created_by = Some(grant.sub.clone());
     let resp = mint_and_record_token(
         &state,
         db,
@@ -261,6 +311,7 @@ async fn cli_exchange(
         grant.admin,
         grant.caches,
         grant.max_exp,
+        created_by,
     )
     .await?;
 
@@ -272,7 +323,7 @@ fn cap_ssh_key_permissions(
     req_admin: Option<bool>,
     req_caches: Option<&IndexMap<CacheNamePattern, ServworksBankCachePerm>>,
 ) -> (bool, IndexMap<CacheNamePattern, CachePermission>) {
-    let effective_admin = caller.is_admin() && req_admin.unwrap_or(true);
+    let effective_admin = caller.is_admin() && req_admin.unwrap_or(false);
 
     let effective_caches = match req_caches {
         None => caller.caches().clone(),
@@ -336,7 +387,7 @@ async fn create_ssh_key(
         .await
         .map_err(ServerError::database_error)?;
     if existing.is_some() {
-        return Err(ErrorKind::RequestError(anyhow!("SSH key already registered")).into());
+        return Err(ErrorKind::Conflict("SSH key already registered".to_owned()).into());
     }
 
     let id = Uuid::new_v4().to_string();
@@ -485,6 +536,7 @@ async fn ssh_verify(
     let caches: IndexMap<CacheNamePattern, CachePermission> =
         serde_json::from_str(&key_row.permissions_json).unwrap_or_default();
 
+    let created_by = Some(key_row.subject.clone());
     let resp = mint_and_record_token(
         &state,
         db,
@@ -493,6 +545,7 @@ async fn ssh_verify(
         key_row.admin,
         caches,
         None,
+        created_by,
     )
     .await?;
 
@@ -519,6 +572,10 @@ pub async fn upsert_revocation_tombstone(
         expires_at: Set(exp_dt),
         revoked: Set(true),
         created_at: Set(Utc::now()),
+        permissions_json: Set(None),
+        alg: Set(None),
+        created_by: Set(None),
+        last_used_at: Set(None),
     })
     .on_conflict(
         OnConflict::column(token::Column::Jti)
@@ -557,10 +614,12 @@ async fn receive_revocation(
         )
         .is_some_and(|(secret, sig)| verify_revocation_webhook(secret.as_bytes(), &body, sig));
 
-    let admin_jwt_ok =
-        req_state.auth.auth_method() == Some(AuthMethod::Jwt) && req_state.auth.is_admin();
+    let admin_auth_ok = matches!(
+        req_state.auth.auth_method(),
+        Some(AuthMethod::Jwt | AuthMethod::Proxy)
+    ) && req_state.auth.is_admin();
 
-    if !sig_ok && !admin_jwt_ok {
+    if !sig_ok && !admin_auth_ok {
         if req_state.auth.token().is_some() {
             return Err(crate::server::access::Error::PermissionDenied.into());
         }
@@ -890,7 +949,17 @@ admin-group = "servworks_admins"
         assert_eq!(reg_res.status(), StatusCode::CREATED);
         let created_key: SshKeyResponse = reg_res.json().await.unwrap();
         assert_eq!(created_key.subject, "bob");
-        assert!(created_key.admin);
+        assert!(!created_key.admin);
+
+        // Duplicate SSH key registration returns 409 Conflict.
+        let dup_res = client
+            .post(format!("{base}/api/v1/auth/ssh-keys"))
+            .header("Authorization", format!("Bearer {}", exchanged.token))
+            .json(&serde_json::json!({ "name": "laptop-dup", "public_key": ssh_pub_str }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(dup_res.status(), StatusCode::CONFLICT);
 
         let list_res = client
             .get(format!("{base}/api/v1/auth/ssh-keys"))

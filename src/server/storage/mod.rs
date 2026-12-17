@@ -42,6 +42,7 @@ pub enum Download {
 }
 
 #[enum_dispatch(StorageBackend)]
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug)]
 pub(crate) enum StorageBackendImpl {
     LocalBackend,
