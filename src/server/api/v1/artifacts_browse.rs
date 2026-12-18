@@ -558,6 +558,7 @@ async fn list_pins_v1(
         let updated_at: String = r
             .try_get::<DateTime<Utc>>("", "updated_at")
             .map(|t| t.to_rfc3339())
+            .or_else(|_| r.try_get::<String>("", "updated_at"))
             .unwrap_or_default();
         let obj_id: Option<i64> = r.try_get("", "obj_id").ok().flatten();
         let object_exists = obj_id.is_some();
@@ -566,7 +567,12 @@ async fn list_pins_v1(
             .try_get::<Option<DateTime<Utc>>>("", "obj_created_at")
             .ok()
             .flatten()
-            .map(|t| t.to_rfc3339());
+            .map(|t| t.to_rfc3339())
+            .or_else(|| {
+                r.try_get::<Option<String>>("", "obj_created_at")
+                    .ok()
+                    .flatten()
+            });
         items.push(json!({
             "name": name,
             "store_path": store_path,
