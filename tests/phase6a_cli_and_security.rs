@@ -1119,3 +1119,182 @@ async fn nix_use_migrates_existing_netrc_warns_short_lived_and_login_preserves_s
 
     Ok(())
 }
+
+#[tokio::test]
+async fn rotate_token_concurrent_double_and_legacy_null_permissions_conflict() -> Result<()> {
+    use bank::server::database::entity::token::{self, Entity as TokenEntity};
+    use sea_orm::ActiveValue::Set;
+    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+
+    let s = spawn_server().await?;
+    let db = Database::connect(&s._config.database.url).await?;
+
+    let created: Value = s
+        .client
+        .post(format!("{}/api/v1/tokens", s.base_url))
+        .bearer_auth(&s.admin_token)
+        .json(&json!({
+            "sub": "rotate-race-user",
+            "ttl_secs": 3600,
+            "caches": { "packages": { "read": true } }
+        }))
+        .send()
+        .await?
+        .json()
+        .await?;
+    let jti = created["jti"].as_str().unwrap().to_owned();
+
+    let url = format!("{}/api/v1/tokens/{jti}/rotate", s.base_url);
+    let req1 = s
+        .client
+        .post(&url)
+        .bearer_auth(&s.admin_token)
+        .json(&json!({}))
+        .send();
+    let req2 = s
+        .client
+        .post(&url)
+        .bearer_auth(&s.admin_token)
+        .json(&json!({}))
+        .send();
+    let (r1, r2) = tokio::join!(req1, req2);
+    let mut statuses = [r1?.status(), r2?.status()];
+    statuses.sort_by_key(|st| st.as_u16());
+    assert_eq!(statuses, [StatusCode::CREATED, StatusCode::CONFLICT]);
+
+    // Sequential double-rotation also returns 409 Conflict.
+    assert_eq!(
+        s.client
+            .post(&url)
+            .bearer_auth(&s.admin_token)
+            .json(&json!({}))
+            .send()
+            .await?
+            .status(),
+        StatusCode::CONFLICT
+    );
+
+    let rows = TokenEntity::find()
+        .filter(token::Column::Subject.eq("rotate-race-user"))
+        .all(&db)
+        .await?;
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows.iter().filter(|r| !r.revoked).count(), 1);
+
+    // Legacy token row with permissions_json IS NULL must fail closed with 409 and remain unrevoked.
+    let now = Utc::now();
+    TokenEntity::insert(token::ActiveModel {
+        jti: Set("legacy-null-perms".to_owned()),
+        name: Set("legacy".to_owned()),
+        subject: Set("legacy-user".to_owned()),
+        expires_at: Set(Some(now + chrono::Duration::hours(1))),
+        revoked: Set(false),
+        created_at: Set(now),
+        permissions_json: Set(None),
+        alg: Set(Some("HS512".to_owned())),
+        created_by: Set(Some("admin".to_owned())),
+        parent_jti: Set(None),
+        last_used_at: Set(None),
+    })
+    .exec(&db)
+    .await?;
+
+    assert_eq!(
+        s.client
+            .post(format!(
+                "{}/api/v1/tokens/legacy-null-perms/rotate",
+                s.base_url
+            ))
+            .bearer_auth(&s.admin_token)
+            .json(&json!({}))
+            .send()
+            .await?
+            .status(),
+        StatusCode::CONFLICT
+    );
+
+    let legacy_row = TokenEntity::find_by_id("legacy-null-perms")
+        .one(&db)
+        .await?
+        .expect("legacy row missing");
+    assert!(!legacy_row.revoked);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn nix_use_migrates_relative_netrc_with_comments_and_login_default() -> Result<()> {
+    let s = spawn_server().await?;
+    let bin = env!("CARGO_BIN_EXE_bank");
+
+    let xdg_cfg = s.dir.path().join("xdg-config");
+    let xdg_state = s.dir.path().join("xdg-state");
+    let xdg_rt = s.dir.path().join("xdg-rt");
+    let other_cwd = s.dir.path().join("unrelated-cwd");
+    let nix_cfg_dir = xdg_cfg.join("nix");
+    fs::create_dir_all(nix_cfg_dir.join("sub"))?;
+    fs::create_dir_all(&other_cwd)?;
+
+    fs::write(
+        nix_cfg_dir.join("sub/custom.netrc"),
+        "# Header comment\nmachine rel.private.example\n  # password rotated\n  login default\n  password rel-secret#1\n",
+    )?;
+    fs::write(
+        nix_cfg_dir.join("nix.conf"),
+        "netrc-file = sub/custom.netrc\n",
+    )?;
+
+    let mut child = Command::new(bin)
+        .current_dir(&other_cwd)
+        .env("XDG_CONFIG_HOME", &xdg_cfg)
+        .env("XDG_STATE_HOME", &xdg_state)
+        .env("XDG_RUNTIME_DIR", &xdg_rt)
+        .args([
+            "auth",
+            "login",
+            "local",
+            &s.base_url,
+            "--token-stdin",
+            "--set-default",
+            "--json",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(s.admin_token.as_bytes())
+        .await?;
+    let login_out = child.wait_with_output().await?;
+    assert!(
+        login_out.status.success(),
+        "auth login failed: {}",
+        String::from_utf8_lossy(&login_out.stderr)
+    );
+
+    let use_out = Command::new(bin)
+        .current_dir(&other_cwd)
+        .env("XDG_CONFIG_HOME", &xdg_cfg)
+        .env("XDG_STATE_HOME", &xdg_state)
+        .env("XDG_RUNTIME_DIR", &xdg_rt)
+        .args(["nix", "use", "packages", "--json"])
+        .output()
+        .await?;
+    assert!(
+        use_out.status.success(),
+        "nix use failed: {}",
+        String::from_utf8_lossy(&use_out.stderr)
+    );
+
+    let netrc_content = fs::read_to_string(xdg_state.join("bank/netrc"))?;
+    assert!(netrc_content.contains("machine rel.private.example"));
+    assert!(netrc_content.contains("password rel-secret#1"));
+    assert!(netrc_content.contains("login default"));
+    assert!(!netrc_content.lines().any(|l| l.trim() == "default"));
+    assert!(!netrc_content.contains("password rotated"));
+
+    Ok(())
+}

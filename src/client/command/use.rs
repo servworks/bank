@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Result, anyhow};
 use clap::Parser;
@@ -31,6 +31,17 @@ fn expand_tilde(raw: &str) -> PathBuf {
     PathBuf::from(raw)
 }
 
+fn resolve_netrc_path(raw: &str, nix_config_path: &Path) -> PathBuf {
+    let expanded = expand_tilde(raw);
+    if expanded.is_relative()
+        && let Some(parent) = nix_config_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        return parent.join(expanded);
+    }
+    expanded
+}
+
 pub async fn run_args(global: &GlobalArgs, sub: Use) -> Result<()> {
     let (server_name, profile, api, cache) = api_client_for_cache(global, &sub.cache).await?;
     let cache_config = api.get_cache_config(&cache).await?;
@@ -53,7 +64,9 @@ pub async fn run_args(global: &GlobalArgs, sub: Use) -> Result<()> {
         .resolved_token_async(BANK_APP, server_name.as_str(), "bank")
         .await?
     {
-        let existing_netrc = nix_config.netrc_file().map(expand_tilde);
+        let existing_netrc = nix_config
+            .netrc_file()
+            .map(|raw| resolve_netrc_path(raw, nix_config.path()));
         let mut nix_netrc = NixNetrc::load_or_migrate(existing_netrc.as_deref()).await?;
         let host = Url::parse(&substituter)?
             .host()
@@ -103,4 +116,26 @@ pub async fn run_args(global: &GlobalArgs, sub: Use) -> Result<()> {
         }
         print_kv(&rows, fmt);
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_resolve_netrc_path_relative_and_absolute() {
+        let cfg_path = Path::new("/tmp/xdg-config/nix/nix.conf");
+        assert_eq!(
+            resolve_netrc_path("custom.netrc", cfg_path),
+            PathBuf::from("/tmp/xdg-config/nix/custom.netrc")
+        );
+        assert_eq!(
+            resolve_netrc_path("sub/my.netrc", cfg_path),
+            PathBuf::from("/tmp/xdg-config/nix/sub/my.netrc")
+        );
+        assert_eq!(
+            resolve_netrc_path("/etc/nix/netrc", cfg_path),
+            PathBuf::from("/etc/nix/netrc")
+        );
+    }
 }

@@ -12,7 +12,7 @@ use chrono::Utc;
 use indexmap::IndexMap;
 use oath::proxy::{extract_proxy_identity, get_single_header};
 use sea_orm::sea_query::Expr;
-use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter};
+use sea_orm::{ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, QueryFilter};
 use tokio::sync::OnceCell;
 
 use crate::server::access::{CachePermission, Token};
@@ -184,7 +184,10 @@ fn auth_error_response(is_oci: bool, err: ServerError) -> Response {
     }
 }
 
-pub async fn is_jti_revoked_chain(db: &DatabaseConnection, start_jti: &str) -> ServerResult<bool> {
+pub async fn is_jti_revoked_chain<C: ConnectionTrait>(
+    db: &C,
+    start_jti: &str,
+) -> ServerResult<bool> {
     let mut visited = HashSet::new();
     let mut current = Some(start_jti.to_owned());
     for _ in 0..16 {

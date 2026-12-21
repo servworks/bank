@@ -4,7 +4,7 @@
 //! binary caches while trying to keep the formatting intact.
 
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Result, anyhow};
 use lazy_static::lazy_static;
@@ -34,7 +34,7 @@ const CACHE_NIXOS_ORG_KEY: &str = "cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ
 #[derive(Debug)]
 pub struct NixConfig {
     /// Path to write the modified configuration back to.
-    path: Option<PathBuf>,
+    path: PathBuf,
 
     /// Configuration lines.
     lines: Vec<Line>,
@@ -66,20 +66,18 @@ impl NixConfig {
             Vec::new()
         };
 
-        Ok(Self {
-            path: Some(path),
-            lines,
-        })
+        Ok(Self { path, lines })
+    }
+
+    /// Returns the path to the loaded `nix.conf`.
+    pub fn path(&self) -> &Path {
+        &self.path
     }
 
     /// Saves the modified configuration file.
     pub async fn save(&self) -> Result<()> {
-        if let Some(path) = &self.path {
-            fs::write(path, self.to_string()).await?;
-            Ok(())
-        } else {
-            Err(anyhow!("Don't know how to save the nix.conf"))
-        }
+        fs::write(&self.path, self.to_string()).await?;
+        Ok(())
     }
 
     /// Adds a new substituter.

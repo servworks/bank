@@ -168,12 +168,25 @@ impl NixNetrc {
     }
 }
 
+fn strip_comment_lines(netrc: &str) -> String {
+    let mut out = String::with_capacity(netrc.len());
+    for line in netrc.lines() {
+        if line.trim_start_matches([' ', '\t']).starts_with('#') {
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
 fn parse_machines(netrc: &str) -> Result<HashMap<String, Machine>> {
+    let stripped = strip_comment_lines(netrc);
     let mut machines = HashMap::new();
     let mut cur_machine = None;
 
     let mut cur;
-    let mut remaining = netrc;
+    let mut remaining = stripped.as_str();
     while !remaining.is_empty() {
         (cur, remaining) = get_next_token(remaining);
 
@@ -218,6 +231,20 @@ fn parse_machines(netrc: &str) -> Result<HashMap<String, Machine>> {
                     machine.password = Some(m_password.to_string());
                 } else {
                     return Err(anyhow!("Password field outside a machine block"));
+                }
+            }
+            "login" | "account" => {
+                let (val, m_remaining) = get_next_token(remaining);
+                remaining = m_remaining;
+
+                if let Some((_, machine)) = &mut cur_machine {
+                    if val.is_empty() {
+                        return Err(anyhow!("Missing value for {cur} field"));
+                    }
+                    machine.other.push(cur.to_string());
+                    machine.other.push(val.to_string());
+                } else {
+                    return Err(anyhow!("{cur} field outside a machine block"));
                 }
             }
             tok => {
@@ -364,5 +391,44 @@ mod tests {
             reloaded.machines["bank.example"].password.as_deref(),
             Some("bank-token")
         );
+    }
+
+    #[test]
+    fn test_netrc_comments_and_login_account_values() {
+        let input = "\
+# Top-level comment
+  \t # Indented comment\r
+machine cache.example
+  # password rotated
+  login default
+  account default
+  password real#secret
+
+# Another comment between blocks
+machine hashpass.example
+  login alice
+  password #leading-hash
+";
+        let machines = parse_machines(input).unwrap();
+        assert_eq!(machines.len(), 2);
+        assert!(!machines.contains_key(""));
+        assert_eq!(
+            machines["cache.example"].password.as_deref(),
+            Some("real#secret")
+        );
+        assert_eq!(
+            machines["cache.example"].other,
+            vec!["login", "default", "account", "default"]
+        );
+        assert_eq!(
+            machines["hashpass.example"].password.as_deref(),
+            Some("#leading-hash")
+        );
+        assert_eq!(machines["hashpass.example"].other, vec!["login", "alice"]);
+
+        let mut serialized = String::new();
+        serialize_machines(&mut serialized, &machines).unwrap();
+        let reparsed = parse_machines(&serialized).unwrap();
+        assert_eq!(machines, reparsed);
     }
 }

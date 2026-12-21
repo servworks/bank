@@ -10,9 +10,10 @@ use axum::{
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use indexmap::IndexMap;
 use sea_orm::ActiveValue::Set;
+use sea_orm::sea_query::Expr;
 use sea_orm::{
-    ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect,
-    TransactionTrait,
+    ColumnTrait, DatabaseTransaction, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder,
+    QuerySelect, TransactionTrait,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -306,7 +307,7 @@ struct RotateTokenRequest {
     alg: Option<String>,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Deserialize)]
 struct StoredPermissions {
     #[serde(default)]
     admin: bool,
@@ -314,37 +315,49 @@ struct StoredPermissions {
     caches: IndexMap<CacheNamePattern, ServworksBankCachePerm>,
 }
 
-async fn rotate_token(
-    Extension(state): Extension<State>,
-    Extension(req_state): Extension<RequestState>,
-    Path(old_jti): Path<String>,
-    body: Option<Json<RotateTokenRequest>>,
-) -> ServerResult<(StatusCode, Json<Value>)> {
-    require_admin(&req_state)?;
-    let req = body.map(|Json(r)| r).unwrap_or_default();
-    let db = state.database().await?;
+async fn rotate_token_in_txn(
+    state: &State,
+    req_state: &RequestState,
+    old_jti: &str,
+    req: &RotateTokenRequest,
+    txn: &DatabaseTransaction,
+) -> ServerResult<Value> {
+    let res = TokenEntity::update_many()
+        .col_expr(token::Column::Revoked, Expr::value(true))
+        .filter(token::Column::Jti.eq(old_jti))
+        .filter(token::Column::Revoked.eq(false))
+        .exec(txn)
+        .await
+        .map_err(ServerError::database_error)?;
 
-    let existing = TokenEntity::find_by_id(old_jti.clone())
-        .one(db)
+    let existing = TokenEntity::find_by_id(old_jti.to_owned())
+        .one(txn)
         .await
         .map_err(ServerError::database_error)?
         .ok_or(ErrorKind::NotFound)?;
-    if existing.revoked {
+
+    if res.rows_affected != 1 {
         return Err(ErrorKind::Conflict("cannot rotate a revoked token".to_owned()).into());
     }
     if let Some(ref pj) = existing.parent_jti
-        && is_jti_revoked_chain(db, pj).await?
+        && is_jti_revoked_chain(txn, pj).await?
     {
         return Err(
             ErrorKind::Conflict("cannot rotate a token with a revoked parent".to_owned()).into(),
         );
     }
 
-    let perms: StoredPermissions = existing
-        .permissions_json
-        .as_deref()
-        .and_then(|s| serde_json::from_str(s).ok())
-        .unwrap_or_default();
+    let Some(raw_perms) = existing.permissions_json.as_deref() else {
+        return Err(ErrorKind::Conflict(
+            "cannot rotate legacy token without stored permissions".to_owned(),
+        )
+        .into());
+    };
+    let perms: StoredPermissions = serde_json::from_str(raw_perms).map_err(|e| {
+        ErrorKind::Conflict(format!(
+            "cannot rotate token with invalid stored permissions: {e}"
+        ))
+    })?;
 
     let default_secs = existing
         .expires_at
@@ -382,16 +395,6 @@ async fn rotate_token(
     let created_by = req_state.auth.username().map(str::to_owned);
     let permissions_json = serialize_token_permissions(perms.admin, token.caches());
 
-    let txn = db.begin().await.map_err(ServerError::database_error)?;
-    TokenEntity::update(token::ActiveModel {
-        jti: Set(existing.jti.clone()),
-        revoked: Set(true),
-        ..Default::default()
-    })
-    .exec(&txn)
-    .await
-    .map_err(ServerError::database_error)?;
-
     TokenEntity::insert(token::ActiveModel {
         jti: Set(new_jti.clone()),
         name: Set(existing.name.clone()),
@@ -405,25 +408,44 @@ async fn rotate_token(
         parent_jti: Set(existing.parent_jti.clone()),
         last_used_at: Set(None),
     })
-    .exec(&txn)
+    .exec(txn)
     .await
     .map_err(ServerError::database_error)?;
-    txn.commit().await.map_err(ServerError::database_error)?;
 
-    Ok((
-        StatusCode::CREATED,
-        Json(json!({
-            "token": encoded,
-            "jti": new_jti,
-            "replaced_jti": old_jti,
-            "name": existing.name,
-            "sub": existing.subject,
-            "alg": alg,
-            "admin": perms.admin,
-            "caches": perms.caches,
-            "expires_at": expires_at.map(|t| t.to_rfc3339()),
-            "created_at": now.to_rfc3339(),
-            "created_by": created_by,
-        })),
-    ))
+    Ok(json!({
+        "token": encoded,
+        "jti": new_jti,
+        "replaced_jti": old_jti,
+        "name": existing.name,
+        "sub": existing.subject,
+        "alg": alg,
+        "admin": perms.admin,
+        "caches": perms.caches,
+        "expires_at": expires_at.map(|t| t.to_rfc3339()),
+        "created_at": now.to_rfc3339(),
+        "created_by": created_by,
+    }))
+}
+
+async fn rotate_token(
+    Extension(state): Extension<State>,
+    Extension(req_state): Extension<RequestState>,
+    Path(old_jti): Path<String>,
+    body: Option<Json<RotateTokenRequest>>,
+) -> ServerResult<(StatusCode, Json<Value>)> {
+    require_admin(&req_state)?;
+    let req = body.map(|Json(r)| r).unwrap_or_default();
+    let db = state.database().await?;
+
+    let txn = db.begin().await.map_err(ServerError::database_error)?;
+    match rotate_token_in_txn(&state, &req_state, &old_jti, &req, &txn).await {
+        Ok(resp) => {
+            txn.commit().await.map_err(ServerError::database_error)?;
+            Ok((StatusCode::CREATED, Json(resp)))
+        }
+        Err(err) => {
+            let _ = txn.rollback().await;
+            Err(err)
+        }
+    }
 }
