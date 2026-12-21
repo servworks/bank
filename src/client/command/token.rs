@@ -1,24 +1,17 @@
 use anyhow::{Result, bail};
-use clap::{Parser, Subcommand};
+use clap::Subcommand;
 use indexmap::IndexMap;
+use oath::cli::{GlobalArgs, Table, emit_output, print_kv};
 use serde_json::json;
 
-use crate::client::api::ApiClient;
-use crate::client::cli::Opts;
-use crate::client::config::Config;
+use crate::client::config::api_client_for_global;
 use crate::server::core::cache::CacheNamePattern;
 use crate::server::token::pq::ServworksBankCachePerm;
 
-/// Manage Bank API tokens via `/api/v1/tokens` (admin).
-#[derive(Debug, Parser)]
-pub struct TokenCmd {
-    #[clap(subcommand)]
-    command: TokenAction,
-}
-
 #[derive(Debug, Subcommand)]
-enum TokenAction {
+pub enum TokenAction {
     /// List recorded tokens.
+    #[clap(alias = "list")]
     Ls {
         #[clap(long)]
         subject: Option<String>,
@@ -30,8 +23,10 @@ enum TokenAction {
         offset: Option<u64>,
     },
     /// Show metadata for a token by JTI.
+    #[clap(alias = "get", alias = "info")]
     Show { jti: String },
     /// Mint a new scoped token.
+    #[clap(alias = "add", alias = "new")]
     Create {
         /// Subject (`sub` claim) for the token.
         subject: String,
@@ -58,6 +53,7 @@ enum TokenAction {
         ttl_secs: Option<u64>,
     },
     /// Revoke a token by JTI.
+    #[clap(alias = "rm", alias = "delete", alias = "remove")]
     Revoke { jti: String },
 }
 
@@ -108,14 +104,10 @@ pub fn parse_cache_perm_specs(
     Ok(map)
 }
 
-pub async fn run(opts: Opts) -> Result<()> {
-    let sub = opts.command.as_token().unwrap();
-    let config = Config::load_from(opts.config.as_deref())?;
-    let (_, server) = config.resolve_server(opts.server.as_ref())?;
-    let api = ApiClient::from_server_config(server)?;
-    let as_json = opts.json;
+pub async fn run_action(global: &GlobalArgs, action: TokenAction) -> Result<()> {
+    let (_, api) = api_client_for_global(global).await?;
 
-    match &sub.command {
+    match action {
         TokenAction::Ls {
             subject,
             revoked,
@@ -124,7 +116,7 @@ pub async fn run(opts: Opts) -> Result<()> {
         } => {
             let mut query: Vec<(&str, String)> = Vec::new();
             if let Some(v) = subject {
-                query.push(("subject", v.clone()));
+                query.push(("subject", v));
             }
             if let Some(v) = revoked {
                 query.push(("revoked", v.to_string()));
@@ -139,33 +131,53 @@ pub async fn run(opts: Opts) -> Result<()> {
             let data = api
                 .get_json_segments_query(&["api", "v1", "tokens"], &pairs)
                 .await?;
-            if as_json {
-                println!("{}", serde_json::to_string_pretty(&data)?);
-            } else if let Some(items) = data["items"].as_array() {
-                for item in items {
-                    println!(
-                        "{}\t{}\t{}\trevoked={}\texpires={}",
-                        item["jti"].as_str().unwrap_or("-"),
-                        item["subject"].as_str().unwrap_or("-"),
-                        item["name"].as_str().unwrap_or("-"),
-                        item["revoked"].as_bool().unwrap_or(false),
-                        item["expires_at"].as_str().unwrap_or("-"),
-                    );
+            emit_output(global, &data, |fmt| {
+                let mut t = Table::new(&["JTI", "SUBJECT", "NAME", "STATUS", "EXPIRES"]);
+                if let Some(items) = data["items"].as_array() {
+                    for item in items {
+                        let status = if item["revoked"].as_bool().unwrap_or(false) {
+                            "revoked"
+                        } else {
+                            "active"
+                        };
+                        t.row([
+                            item["jti"].as_str().unwrap_or("-"),
+                            item["subject"].as_str().unwrap_or("-"),
+                            item["name"].as_str().unwrap_or("-"),
+                            status,
+                            item["expires_at"].as_str().unwrap_or("-"),
+                        ]);
+                    }
                 }
-            }
+                t.print(fmt);
+            })
         }
         TokenAction::Show { jti } => {
-            let data = api.get_json_segments(&["api", "v1", "tokens", jti]).await?;
-            if as_json {
-                println!("{}", serde_json::to_string_pretty(&data)?);
-            } else {
-                println!("jti={}", data["jti"].as_str().unwrap_or("-"));
-                println!("subject={}", data["subject"].as_str().unwrap_or("-"));
-                println!("name={}", data["name"].as_str().unwrap_or("-"));
-                println!("alg={}", data["alg"].as_str().unwrap_or("-"));
-                println!("revoked={}", data["revoked"].as_bool().unwrap_or(false));
-                println!("expires_at={}", data["expires_at"].as_str().unwrap_or("-"));
-            }
+            let data = api
+                .get_json_segments(&["api", "v1", "tokens", &jti])
+                .await?;
+            emit_output(global, &data, |fmt| {
+                print_kv(
+                    &[
+                        ("JTI", data["jti"].as_str().unwrap_or("-").to_owned()),
+                        (
+                            "Subject",
+                            data["subject"].as_str().unwrap_or("-").to_owned(),
+                        ),
+                        ("Name", data["name"].as_str().unwrap_or("-").to_owned()),
+                        ("Alg", data["alg"].as_str().unwrap_or("-").to_owned()),
+                        (
+                            "Revoked",
+                            data["revoked"].as_bool().unwrap_or(false).to_string(),
+                        ),
+                        (
+                            "Expires",
+                            data["expires_at"].as_str().unwrap_or("-").to_owned(),
+                        ),
+                    ],
+                    fmt,
+                );
+            })
         }
         TokenAction::Create {
             subject,
@@ -176,7 +188,7 @@ pub async fn run(opts: Opts) -> Result<()> {
             admin,
             caches,
         } => {
-            let parsed_caches = parse_cache_perm_specs(caches)?;
+            let parsed_caches = parse_cache_perm_specs(&caches)?;
             let mut body = json!({
                 "sub": subject,
                 "admin": admin,
@@ -197,11 +209,9 @@ pub async fn run(opts: Opts) -> Result<()> {
             let data = api
                 .post_json_segments(&["api", "v1", "tokens"], &body)
                 .await?;
-            if as_json {
-                println!("{}", serde_json::to_string_pretty(&data)?);
-            } else {
+            emit_output(global, &data, |_| {
                 println!("{}", data["token"].as_str().unwrap_or(""));
-            }
+            })
         }
         TokenAction::Rotate {
             jti,
@@ -216,27 +226,21 @@ pub async fn run(opts: Opts) -> Result<()> {
                 body["ttl_secs"] = json!(v);
             }
             let data = api
-                .post_json_segments(&["api", "v1", "tokens", jti, "rotate"], &body)
+                .post_json_segments(&["api", "v1", "tokens", &jti, "rotate"], &body)
                 .await?;
-            if as_json {
-                println!("{}", serde_json::to_string_pretty(&data)?);
-            } else {
+            emit_output(global, &data, |_| {
                 println!("{}", data["token"].as_str().unwrap_or(""));
-            }
+            })
         }
         TokenAction::Revoke { jti } => {
             let data = api
-                .delete_segments_query(&["api", "v1", "tokens", jti], &[])
+                .delete_segments_query(&["api", "v1", "tokens", &jti], &[])
                 .await?;
-            if as_json {
-                println!("{}", serde_json::to_string_pretty(&data)?);
-            } else {
-                println!("revoked {jti}");
-            }
+            emit_output(global, &data, |fmt| {
+                print_kv(&[("Revoked", jti.clone())], fmt);
+            })
         }
     }
-
-    Ok(())
 }
 
 #[cfg(test)]

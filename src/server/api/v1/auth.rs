@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::server::access::http::AuthMethod;
+use crate::server::access::http::{AuthMethod, is_jti_revoked_chain};
 use crate::server::access::ssh_auth::{
     CODE_TTL_SECS, CliLoginGrant, SSH_LOGIN_NAMESPACE, parse_and_validate_ssh_pubkey,
     validate_loopback_callback, validate_state, verify_ssh_signature,
@@ -37,7 +37,9 @@ use crate::server::error::{ErrorKind, ServerError, ServerResult};
 use crate::server::token::pq::ServworksBankCachePerm;
 use crate::server::{RequestState, State};
 
-pub use oath::token::{TokenExchangeResponse, WhoamiResponse};
+pub use oath::token::TokenExchangeResponse;
+#[cfg(test)]
+use oath::token::WhoamiResponse;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct BankWhoamiResponse {
@@ -45,10 +47,12 @@ pub struct BankWhoamiResponse {
     pub admin: bool,
     pub auth_method: String,
     pub service: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub jti: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub exp: Option<i64>,
+    #[serde(default)]
+    pub groups: Vec<String>,
     pub caches: IndexMap<CacheNamePattern, ServworksBankCachePerm>,
 }
 
@@ -93,6 +97,10 @@ pub struct CreateSshKeyRequest {
     pub admin: Option<bool>,
     #[serde(default)]
     pub caches: Option<IndexMap<CacheNamePattern, ServworksBankCachePerm>>,
+    #[serde(default)]
+    pub claims: Option<Value>,
+    #[serde(default)]
+    pub ttl_seconds: Option<u64>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -102,6 +110,8 @@ pub struct SshKeyResponse {
     pub fingerprint: String,
     pub subject: String,
     pub admin: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<String>,
     pub created_at: String,
 }
 
@@ -147,6 +157,7 @@ async fn mint_and_record_token(
     caches: IndexMap<CacheNamePattern, CachePermission>,
     max_exp: Option<i64>,
     created_by: Option<String>,
+    parent_jti: Option<String>,
 ) -> ServerResult<TokenExchangeResponse> {
     let now = Utc::now();
     let default_exp = now + ChronoDuration::days(DEFAULT_LOGIN_TOKEN_DAYS);
@@ -191,6 +202,7 @@ async fn mint_and_record_token(
         permissions_json: Set(Some(permissions_json)),
         alg: Set(Some(alg.to_string())),
         created_by: Set(created_by),
+        parent_jti: Set(parent_jti),
         last_used_at: Set(None),
     })
     .exec(db)
@@ -233,6 +245,7 @@ async fn whoami(
         service: SERVICE_NAME.to_string(),
         jti: token.jti().map(str::to_owned),
         exp,
+        groups: token.groups().to_vec(),
         caches,
     }))
 }
@@ -267,11 +280,16 @@ async fn cli_login(
         Some(AuthMethod::Jwt) => Some(token.expires_at_unix()),
         _ => None,
     };
+    let parent_jti = match req_state.auth.auth_method() {
+        Some(AuthMethod::Jwt) => token.jti().map(str::to_owned),
+        _ => None,
+    };
     let grant = CliLoginGrant {
         sub: sub.to_string(),
         admin: token.is_admin(),
         caches: token.caches().clone(),
         max_exp,
+        parent_jti,
     };
     let code = state
         .ephemeral_auth
@@ -302,6 +320,11 @@ async fn cli_exchange(
         .ok_or(ErrorKind::Unauthorized)?;
 
     let db = state.database().await?;
+    if let Some(ref pj) = grant.parent_jti
+        && is_jti_revoked_chain(db, pj).await?
+    {
+        return Err(ErrorKind::Unauthorized.into());
+    }
     let created_by = Some(grant.sub.clone());
     let resp = mint_and_record_token(
         &state,
@@ -312,51 +335,98 @@ async fn cli_exchange(
         grant.caches,
         grant.max_exp,
         created_by,
+        grant.parent_jti,
     )
     .await?;
 
     Ok(Json(resp))
 }
 
-fn cap_ssh_key_permissions(
+type SshKeyCacheMap = IndexMap<CacheNamePattern, ServworksBankCachePerm>;
+
+fn parse_ssh_key_claims(raw: &Value) -> ServerResult<(Option<bool>, Option<SshKeyCacheMap>)> {
+    let root = raw
+        .get(oath::claims::SERVWORKS_CLAIMS_KEY)
+        .unwrap_or(raw)
+        .as_object()
+        .ok_or_else(|| ErrorKind::RequestError(anyhow!("claims must be a JSON object")))?;
+    let admin = root.get("admin").and_then(Value::as_bool);
+    let caches_val = root
+        .get("bank")
+        .and_then(|b| b.get("caches"))
+        .or_else(|| root.get("caches"));
+    let caches = match caches_val {
+        Some(v) => {
+            let parsed: IndexMap<CacheNamePattern, ServworksBankCachePerm> =
+                serde_json::from_value(v.clone()).map_err(|e| {
+                    ErrorKind::RequestError(anyhow!("invalid caches in claims JSON: {e}"))
+                })?;
+            Some(parsed)
+        }
+        None => None,
+    };
+    Ok((admin, caches))
+}
+
+fn resolve_ssh_key_permissions(
     caller: &Token,
     req_admin: Option<bool>,
-    req_caches: Option<&IndexMap<CacheNamePattern, ServworksBankCachePerm>>,
-) -> (bool, IndexMap<CacheNamePattern, CachePermission>) {
-    let effective_admin = caller.is_admin() && req_admin.unwrap_or(false);
+    req_caches: Option<IndexMap<CacheNamePattern, ServworksBankCachePerm>>,
+    req_claims: Option<&Value>,
+) -> ServerResult<(bool, IndexMap<CacheNamePattern, CachePermission>)> {
+    let (claims_admin, claims_caches) = match req_claims {
+        Some(v) => parse_ssh_key_claims(v)?,
+        None => (None, None),
+    };
+    let desired_admin = match (req_admin, claims_admin) {
+        (Some(a), Some(b)) => Some(a || b),
+        (a, b) => a.or(b),
+    };
+    let desired_caches = match (req_caches, claims_caches) {
+        (Some(mut a), Some(b)) => {
+            for (pat, perm) in b {
+                let mut merged = a.get(&pat).map(CachePermission::from).unwrap_or_default();
+                merged.merge(&CachePermission::from(&perm));
+                a.insert(pat, ServworksBankCachePerm::from(&merged));
+            }
+            Some(a)
+        }
+        (a, b) => a.or(b),
+    };
 
-    let effective_caches = match req_caches {
+    if desired_admin == Some(true) && !caller.is_admin() {
+        return Err(crate::server::access::Error::PermissionDenied.into());
+    }
+    let effective_admin = caller.is_admin() && desired_admin.unwrap_or(false);
+
+    let effective_caches = match desired_caches {
         None => caller.caches().clone(),
         Some(requested) if caller.is_admin() => requested
             .iter()
             .map(|(pat, perm)| (pat.clone(), CachePermission::from(perm)))
             .collect(),
         Some(requested) => {
-            // Non-admin keys may only grant permissions on patterns the caller holds,
-            // intersected with the caller's own permissions.
-            let mut capped = IndexMap::new();
-            let wildcard = CacheNamePattern::new("*".to_string()).ok();
-            let caller_wildcard = wildcard.as_ref().and_then(|w| caller.caches().get(w));
-
-            for (pat, perm) in requested {
+            let mut out = IndexMap::new();
+            for (req_pat, req_perm) in &requested {
+                let desired = CachePermission::from(req_perm);
                 let mut limit = CachePermission::default();
-                if let Some(exact) = caller.caches().get(pat) {
-                    limit.merge(exact);
+                for (pat, perm) in caller.caches() {
+                    if oath::claims::pattern_covered_by(pat.as_str(), req_pat.as_str(), false) {
+                        limit.merge(perm);
+                    }
                 }
-                if let Some(wc) = caller_wildcard {
-                    limit.merge(wc);
+                if !limit.covers(&desired) {
+                    return Err(crate::server::access::Error::PermissionDenied.into());
                 }
-                let mut desired = CachePermission::from(perm);
-                desired.intersect(&limit);
                 if desired.can_discover() {
-                    capped.insert(pat.clone(), desired);
+                    out.insert(req_pat.clone(), desired);
                 }
             }
-            capped
+            out
         }
     };
 
-    (effective_admin, effective_caches)
+    Ok((effective_admin, effective_caches))
 }
 
 async fn create_ssh_key(
@@ -377,8 +447,43 @@ async fn create_ssh_key(
     let fingerprint = validated.fingerprint;
     let normalized_pk = validated.public_key;
 
-    let (admin, caches) = cap_ssh_key_permissions(caller, req.admin, req.caches.as_ref());
+    let (admin, caches) =
+        resolve_ssh_key_permissions(caller, req.admin, req.caches, req.claims.as_ref())?;
     let permissions_json = serde_json::to_string(&caches).map_err(ServerError::request_error)?;
+
+    let now = Utc::now();
+    let requested_exp = match req.ttl_seconds {
+        Some(0) => {
+            return Err(
+                ErrorKind::RequestError(anyhow!("ttl_seconds must be greater than zero")).into(),
+            );
+        }
+        Some(ttl) => {
+            let secs = i64::try_from(ttl)
+                .map_err(|_| ErrorKind::RequestError(anyhow!("ttl_seconds overflow")))?;
+            let exp = now
+                .checked_add_signed(ChronoDuration::seconds(secs))
+                .ok_or_else(|| ErrorKind::RequestError(anyhow!("ttl_seconds overflow")))?;
+            Some(exp)
+        }
+        None => None,
+    };
+
+    let (parent_jti, expires_at) = if req_state.auth.auth_method() == Some(AuthMethod::Jwt) {
+        let caller_exp_ts = caller.expires_at_unix();
+        if caller_exp_ts <= now.timestamp() {
+            return Err(ErrorKind::Unauthorized.into());
+        }
+        let caller_exp = DateTime::from_timestamp(caller_exp_ts, 0);
+        let effective_exp = match (requested_exp, caller_exp) {
+            (Some(r), Some(c)) => Some(r.min(c)),
+            (None, Some(c)) => Some(c),
+            (r, None) => r,
+        };
+        (caller.jti().map(str::to_owned), effective_exp)
+    } else {
+        (None, requested_exp)
+    };
 
     let db = state.database().await?;
     let existing = SshKeyEntity::find()
@@ -391,7 +496,6 @@ async fn create_ssh_key(
     }
 
     let id = Uuid::new_v4().to_string();
-    let now = Utc::now();
     SshKeyEntity::insert(ssh_key::ActiveModel {
         id: Set(id.clone()),
         subject: Set(sub.to_string()),
@@ -400,6 +504,8 @@ async fn create_ssh_key(
         fingerprint: Set(fingerprint.clone()),
         permissions_json: Set(permissions_json),
         admin: Set(admin),
+        parent_jti: Set(parent_jti),
+        expires_at: Set(expires_at),
         created_at: Set(now),
     })
     .exec(db)
@@ -414,6 +520,7 @@ async fn create_ssh_key(
             fingerprint,
             subject: sub.to_string(),
             admin,
+            expires_at: expires_at.map(|t| t.to_rfc3339()),
             created_at: now.to_rfc3339(),
         }),
     ))
@@ -437,6 +544,11 @@ async fn list_ssh_keys(
             None => select = select.filter(ssh_key::Column::Subject.eq(sub)),
         }
     } else {
+        if let Some(target) = query.subject.as_deref()
+            && target != sub
+        {
+            return Err(crate::server::access::Error::PermissionDenied.into());
+        }
         select = select.filter(ssh_key::Column::Subject.eq(sub));
     }
 
@@ -450,6 +562,7 @@ async fn list_ssh_keys(
             fingerprint: row.fingerprint,
             subject: row.subject,
             admin: row.admin,
+            expires_at: row.expires_at.map(|t| t.to_rfc3339()),
             created_at: row.created_at.to_rfc3339(),
         })
         .collect();
@@ -533,10 +646,23 @@ async fn ssh_verify(
         return Err(ErrorKind::Unauthorized.into());
     }
 
+    if let Some(exp) = key_row.expires_at
+        && Utc::now() >= exp
+    {
+        return Err(ErrorKind::Unauthorized.into());
+    }
+
+    if let Some(ref pj) = key_row.parent_jti
+        && is_jti_revoked_chain(db, pj).await?
+    {
+        return Err(ErrorKind::Unauthorized.into());
+    }
+
     let caches: IndexMap<CacheNamePattern, CachePermission> =
         serde_json::from_str(&key_row.permissions_json).unwrap_or_default();
 
     let created_by = Some(key_row.subject.clone());
+    let max_exp = key_row.expires_at.map(|t| t.timestamp());
     let resp = mint_and_record_token(
         &state,
         db,
@@ -544,8 +670,9 @@ async fn ssh_verify(
         key_row.subject,
         key_row.admin,
         caches,
-        None,
+        max_exp,
         created_by,
+        key_row.parent_jti,
     )
     .await?;
 
@@ -575,6 +702,7 @@ pub async fn upsert_revocation_tombstone(
         permissions_json: Set(None),
         alg: Set(None),
         created_by: Set(None),
+        parent_jti: Set(None),
         last_used_at: Set(None),
     })
     .on_conflict(

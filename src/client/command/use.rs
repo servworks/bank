@@ -1,32 +1,23 @@
 use anyhow::{Result, anyhow};
 use clap::Parser;
+use oath::cli::{GlobalArgs, emit_output, print_kv};
 use reqwest::Url;
+use serde_json::json;
 
-use crate::client::api::ApiClient;
 use crate::client::cache::CacheRef;
-use crate::client::cli::Opts;
-use crate::client::config::Config;
+use crate::client::config::{BANK_APP, api_client_for_cache};
 use crate::client::nix_config::NixConfig;
 use crate::client::nix_netrc::NixNetrc;
 
 /// Configure Nix to use a binary cache.
 #[derive(Debug, Parser)]
 pub struct Use {
-    /// The cache to configure.
-    ///
-    /// This can be either `servername:cachename` or `cachename`
-    /// when using the default server.
-    cache: CacheRef,
+    /// The cache to configure (`servername:cachename` or `cachename`).
+    pub cache: CacheRef,
 }
 
-pub async fn run(opts: Opts) -> Result<()> {
-    let sub = opts.command.as_use().unwrap();
-    let config = Config::load_from(opts.config.as_deref())?;
-
-    let (server_name, server, cache) =
-        config.resolve_cache_with_overrides(&sub.cache, opts.server.as_ref())?;
-
-    let api = ApiClient::from_server_config(server.clone())?;
+pub async fn run_args(global: &GlobalArgs, sub: Use) -> Result<()> {
+    let (server_name, profile, api, cache) = api_client_for_cache(global, &sub.cache).await?;
     let cache_config = api.get_cache_config(&cache).await?;
 
     let substituter = cache_config
@@ -38,38 +29,51 @@ pub async fn run(opts: Opts) -> Result<()> {
         )
     })?;
 
-    eprintln!(
-        "Configuring Nix to use \"{cache}\" on \"{server_name}\":",
-        cache = cache.as_str(),
-        server_name = server_name.as_str(),
-    );
-
-    // Modify nix.conf
-    eprintln!("+ Substituter: {}", substituter);
-    eprintln!("+ Trusted Public Key: {}", public_key);
-
     let mut nix_config = NixConfig::load().await?;
     nix_config.add_substituter(&substituter);
     nix_config.add_trusted_public_key(&public_key);
 
-    // Modify netrc
-    if let Some(token) = server.token()? {
-        eprintln!("+ Access Token");
-
+    let mut netrc_written: Option<String> = None;
+    if let Some(token) = profile
+        .resolved_token_async(BANK_APP, server_name.as_str(), "bank")
+        .await?
+    {
         let mut nix_netrc = NixNetrc::load().await?;
         let host = Url::parse(&substituter)?
             .host()
             .map(|h| h.to_string())
-            .unwrap();
-        nix_netrc.add_token(host, token.to_string());
+            .ok_or_else(|| anyhow!("substituter URL missing host: {substituter}"))?;
+        nix_netrc.add_token(host, token);
         nix_netrc.save().await?;
 
-        let netrc_path = nix_netrc.path().unwrap().to_str().unwrap();
-
-        nix_config.set_netrc_file(netrc_path);
+        let netrc_path = nix_netrc
+            .path()
+            .ok_or_else(|| anyhow!("missing netrc path"))?
+            .display()
+            .to_string();
+        nix_config.set_netrc_file(&netrc_path);
+        netrc_written = Some(netrc_path);
     }
 
     nix_config.save().await?;
 
-    Ok(())
+    let out = json!({
+        "cache": cache.as_str(),
+        "server": server_name.as_str(),
+        "substituter": substituter,
+        "public_key": public_key,
+        "netrc_file": netrc_written,
+    });
+    emit_output(global, &out, |fmt| {
+        let mut rows = vec![
+            ("Cache", cache.as_str().to_owned()),
+            ("Server", server_name.as_str().to_owned()),
+            ("Substituter", substituter.clone()),
+            ("Public key", public_key.clone()),
+        ];
+        if let Some(ref p) = netrc_written {
+            rows.push(("Netrc file", p.clone()));
+        }
+        print_kv(&rows, fmt);
+    })
 }

@@ -1,41 +1,39 @@
-use std::env;
-use std::path::PathBuf;
+use std::process::ExitCode;
 
-use anyhow::{Result, anyhow};
-use clap::{CommandFactory, Parser, Subcommand};
+use anyhow::Result;
+use clap::{Parser, Subcommand};
 use clap_complete::Shell;
+use oath::cli::{AuthLogoutArgs, GlobalArgs, print_completions};
 
 use bank::client;
-use bank::client::cache::ServerName;
+use bank::client::cli::bank_exit_code;
 use bank::client::command::{
-    api::ApiCmd, artifact::ArtifactCmd, cache::Cache, gc::GcCmd, get_closure::GetClosure,
-    lfs::LfsCmd, login::Login, object::ObjectCmd, oci::OciCmd, pin::PinCmd, push::Push,
-    release::ReleaseCmd, server::ServerCmd, ssh_key::SshKeyCmd, stats::StatsCmd, token::TokenCmd,
-    r#use::Use, watch_store::WatchStore, whoami::Whoami,
+    artifact::{self, ArtifactAction},
+    auth::{self, AuthCommand, BankLoginArgs},
+    cache::{self, CacheCommand},
+    get_closure::{self, GetClosure},
+    nix::{self, NixCommand},
+    push::{self, Push},
+    registry::{self, RegistryCommand},
+    release::{self, ReleaseAction},
+    system::{self, SystemCommand},
+    r#use::{self, Use},
 };
 use bank::server::admin::{self, AdminCommand};
 use bank::server::serve::{self, ServeArgs};
 
 #[derive(Debug, Parser)]
-#[clap(
+#[command(
+    name = "bank",
     version,
-    about = "Universal Nix binary cache and artifact store server and CLI"
+    about = "Universal Nix binary cache and artifact store server and CLI",
+    propagate_version = true
 )]
-#[clap(propagate_version = true)]
-struct Opts {
-    /// Path to config file (server config for `serve`/`admin`, client config for client commands).
-    #[clap(short = 'f', long, global = true)]
-    config: Option<PathBuf>,
+struct Cli {
+    #[command(flatten)]
+    global: GlobalArgs,
 
-    /// Server name override for client commands.
-    #[clap(long, global = true)]
-    server: Option<ServerName>,
-
-    /// Emit machine-readable JSON output where supported.
-    #[clap(long, global = true)]
-    json: bool,
-
-    #[clap(subcommand)]
+    #[command(subcommand)]
     command: Command,
 }
 
@@ -45,242 +43,268 @@ enum Command {
     Serve(ServeArgs),
     /// Server administration utilities.
     Admin {
-        #[clap(subcommand)]
+        #[command(subcommand)]
         command: AdminCommand,
     },
-    Login(Login),
-    Use(Use),
-    Server(ServerCmd),
-    Whoami(Whoami),
-    SshKey(SshKeyCmd),
+    /// Authentication, profiles, tokens, and SSH keys.
+    Auth {
+        #[command(subcommand)]
+        command: AuthCommand,
+    },
+    /// Manage caches and upstream binary caches.
+    Cache {
+        #[command(subcommand)]
+        command: CacheCommand,
+    },
+    /// Nix store operations (push, watch-store, use, pins, objects).
+    Nix {
+        #[command(subcommand)]
+        command: NixCommand,
+    },
+    /// Manage generic files and CI artifacts.
+    Artifact {
+        #[command(subcommand)]
+        command: ArtifactAction,
+    },
+    /// Manage Git / Veco release assets and channel refs.
+    Release {
+        #[command(subcommand)]
+        command: ReleaseAction,
+    },
+    /// Manage OCI images and Git LFS repositories.
+    Registry {
+        #[command(subcommand)]
+        command: RegistryCommand,
+    },
+    /// System operations, garbage collection, stats, health, schema, and completions.
+    System {
+        #[command(subcommand)]
+        command: SystemCommand,
+    },
+
+    #[command(hide = true)]
+    Login(BankLoginArgs),
+    #[command(hide = true)]
+    Logout(AuthLogoutArgs),
+    #[command(hide = true)]
+    Whoami,
+    #[command(name = "gen-completions", hide = true)]
+    GenCompletions { shell: Shell },
+    #[command(hide = true)]
     Push(Push),
-    Cache(Cache),
-    Object(ObjectCmd),
-    Artifact(ArtifactCmd),
-    Release(ReleaseCmd),
-    Oci(OciCmd),
-    Lfs(LfsCmd),
-    Token(TokenCmd),
-    Gc(GcCmd),
-    Stats(StatsCmd),
-    Pin(PinCmd),
-    Api(ApiCmd),
-    WatchStore(WatchStore),
-    #[clap(hide = true)]
+    #[command(hide = true)]
+    Use(Use),
+    #[command(hide = true)]
     GetClosure(GetClosure),
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
-    oath::tls::install_pq_crypto_provider();
-
-    if let Some("gen-completions") = env::args().nth(1).as_deref() {
-        return gen_completions(env::args().nth(2));
+async fn run(cli: Cli) -> Result<()> {
+    if let Command::GenCompletions { shell }
+    | Command::System {
+        command: SystemCommand::Completions { shell },
+    } = cli.command
+    {
+        print_completions::<Cli>("bank", shell);
+        return Ok(());
     }
 
-    let opts = Opts::parse();
-    let json = opts.json;
-    match opts.command {
-        Command::Serve(serve_args) => serve::run(opts.config, serve_args).await,
-        Command::Admin { command } => admin::run(opts.config, json, command).await,
-        Command::Login(cmd) => {
+    let g = &cli.global;
+    match cli.command {
+        Command::Serve(serve_args) => serve::run(g.config.clone(), serve_args).await,
+        Command::Admin { command } => admin::run(g, command).await,
+        Command::Auth { command } => {
             client::init_logging()?;
-            client::run_command(
-                opts.config,
-                opts.server,
-                json,
-                client::cli::Command::Login(cmd),
-            )
-            .await
+            auth::run(g, command).await
         }
-        Command::Use(cmd) => {
+        Command::Cache { command } => {
             client::init_logging()?;
-            client::run_command(
-                opts.config,
-                opts.server,
-                json,
-                client::cli::Command::Use(cmd),
-            )
-            .await
+            cache::run_command(g, command).await
         }
-        Command::Server(cmd) => {
+        Command::Nix { command } => {
             client::init_logging()?;
-            client::run_command(
-                opts.config,
-                opts.server,
-                json,
-                client::cli::Command::Server(cmd),
-            )
-            .await
+            nix::run(g, command).await
         }
-        Command::Whoami(cmd) => {
+        Command::Artifact { command } => {
             client::init_logging()?;
-            client::run_command(
-                opts.config,
-                opts.server,
-                json,
-                client::cli::Command::Whoami(cmd),
-            )
-            .await
+            artifact::run_action(g, command).await
         }
-        Command::SshKey(cmd) => {
+        Command::Release { command } => {
             client::init_logging()?;
-            client::run_command(
-                opts.config,
-                opts.server,
-                json,
-                client::cli::Command::SshKey(cmd),
-            )
-            .await
+            release::run_action(g, command).await
         }
-        Command::Push(cmd) => {
+        Command::Registry { command } => {
             client::init_logging()?;
-            client::run_command(
-                opts.config,
-                opts.server,
-                json,
-                client::cli::Command::Push(cmd),
-            )
-            .await
+            registry::run(g, command).await
         }
-        Command::Cache(cmd) => {
+        Command::System { command } => {
             client::init_logging()?;
-            client::run_command(
-                opts.config,
-                opts.server,
-                json,
-                client::cli::Command::Cache(cmd),
-            )
-            .await
+            system::run(g, command).await
         }
-        Command::Object(cmd) => {
+        Command::Login(args) => {
             client::init_logging()?;
-            client::run_command(
-                opts.config,
-                opts.server,
-                json,
-                client::cli::Command::Object(cmd),
-            )
-            .await
+            auth::run_login(g, &args).await
         }
-        Command::Artifact(cmd) => {
+        Command::Logout(args) => {
             client::init_logging()?;
-            client::run_command(
-                opts.config,
-                opts.server,
-                json,
-                client::cli::Command::Artifact(cmd),
-            )
-            .await
+            auth::run_logout(g, &args).await
         }
-        Command::Release(cmd) => {
+        Command::Whoami => {
             client::init_logging()?;
-            client::run_command(
-                opts.config,
-                opts.server,
-                json,
-                client::cli::Command::Release(cmd),
-            )
-            .await
+            auth::run_whoami(g).await
         }
-        Command::Oci(cmd) => {
+        Command::Push(args) => {
             client::init_logging()?;
-            client::run_command(
-                opts.config,
-                opts.server,
-                json,
-                client::cli::Command::Oci(cmd),
-            )
-            .await
+            push::run_args(g, args).await
         }
-        Command::Lfs(cmd) => {
+        Command::Use(args) => {
             client::init_logging()?;
-            client::run_command(
-                opts.config,
-                opts.server,
-                json,
-                client::cli::Command::Lfs(cmd),
-            )
-            .await
+            r#use::run_args(g, args).await
         }
-        Command::Token(cmd) => {
+        Command::GetClosure(args) => {
             client::init_logging()?;
-            client::run_command(
-                opts.config,
-                opts.server,
-                json,
-                client::cli::Command::Token(cmd),
-            )
-            .await
+            get_closure::run_args(g, args).await
         }
-        Command::Gc(cmd) => {
-            client::init_logging()?;
-            client::run_command(
-                opts.config,
-                opts.server,
-                json,
-                client::cli::Command::Gc(cmd),
-            )
-            .await
-        }
-        Command::Stats(cmd) => {
-            client::init_logging()?;
-            client::run_command(
-                opts.config,
-                opts.server,
-                json,
-                client::cli::Command::Stats(cmd),
-            )
-            .await
-        }
-        Command::Pin(cmd) => {
-            client::init_logging()?;
-            client::run_command(
-                opts.config,
-                opts.server,
-                json,
-                client::cli::Command::Pin(cmd),
-            )
-            .await
-        }
-        Command::Api(cmd) => {
-            client::init_logging()?;
-            client::run_command(
-                opts.config,
-                opts.server,
-                json,
-                client::cli::Command::Api(cmd),
-            )
-            .await
-        }
-        Command::WatchStore(cmd) => {
-            client::init_logging()?;
-            client::run_command(
-                opts.config,
-                opts.server,
-                json,
-                client::cli::Command::WatchStore(cmd),
-            )
-            .await
-        }
-        Command::GetClosure(cmd) => {
-            client::init_logging()?;
-            client::run_command(
-                opts.config,
-                opts.server,
-                json,
-                client::cli::Command::GetClosure(cmd),
-            )
-            .await
+        Command::GenCompletions { .. } => unreachable!(),
+    }
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    oath::tls::install_pq_crypto_provider();
+    let cli = Cli::parse();
+    match run(cli).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            let code = bank_exit_code(&err);
+            eprintln!("error: {err:#}");
+            ExitCode::from(code as u8)
         }
     }
 }
 
-fn gen_completions(shell: Option<String>) -> Result<()> {
-    let shell: Shell = shell
-        .ok_or_else(|| anyhow!("Must specify a shell."))?
-        .parse()
-        .map_err(|e: String| anyhow!("{e}"))?;
-    clap_complete::generate(shell, &mut Opts::command(), "bank", &mut std::io::stdout());
-    Ok(())
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    #[test]
+    fn cli_definition_is_valid_and_within_9_slot_budget() {
+        let cmd = Cli::command();
+        cmd.clone().debug_assert();
+
+        let visible: Vec<&str> = cmd
+            .get_subcommands()
+            .filter(|s| !s.is_hide_set() && s.get_name() != "help")
+            .map(|s| s.get_name())
+            .collect();
+        assert!(
+            visible.len() <= 9,
+            "bank visible top-level slots = {} ({visible:?})",
+            visible.len()
+        );
+        assert_eq!(
+            visible,
+            vec![
+                "serve", "admin", "auth", "cache", "nix", "artifact", "release", "registry",
+                "system"
+            ]
+        );
+    }
+
+    #[test]
+    fn hidden_compat_and_nixos_invocations_parse() {
+        let cases: &[&[&str]] = &[
+            &[
+                "bank",
+                "serve",
+                "-f",
+                "/etc/bank.toml",
+                "--mode",
+                "monolithic",
+            ],
+            &[
+                "bank",
+                "serve",
+                "-f",
+                "/etc/bank.toml",
+                "--mode",
+                "garbage-collector-once",
+            ],
+            &[
+                "bank",
+                "admin",
+                "-f",
+                "/etc/bank.toml",
+                "make-token",
+                "--sub",
+                "halo-ui",
+                "--validity",
+                "3650d",
+                "--admin",
+                "--pull",
+                "*",
+                "--push",
+                "*",
+                "--delete",
+                "*",
+                "--create-cache",
+                "*",
+                "--configure-cache",
+                "*",
+                "--configure-cache-retention",
+                "*",
+                "--destroy-cache",
+                "*",
+            ],
+            &["bank", "login", "prod", "https://bank.example.com"],
+            &["bank", "logout", "--sso"],
+            &["bank", "whoami", "--json"],
+            &["bank", "gen-completions", "bash"],
+            &["bank", "push", "public", "/nix/store/aaa-test"],
+            &["bank", "use", "public"],
+            &["bank", "get-closure", "/nix/store/aaa-test"],
+            &[
+                "bank", "auth", "ssh-key", "add", "laptop", "-", "--cache", "public", "--read",
+                "--write",
+            ],
+            &["bank", "auth", "ssh-key", "ls", "--subject", "all"],
+            &["bank", "cache", "rm", "dev", "--hard", "--no-confirm"],
+            &["bank", "cache", "upstream", "show", "public", "1"],
+            &[
+                "bank",
+                "cache",
+                "upstream",
+                "prewarm-status",
+                "public",
+                "1",
+                "job-1",
+            ],
+            &["bank", "nix", "pin", "show", "public", "main"],
+            &[
+                "bank",
+                "nix",
+                "object",
+                "rm-batch",
+                "public",
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            ],
+            &[
+                "bank", "release", "ref", "show", "public", "acme/app", "latest",
+            ],
+            &[
+                "bank",
+                "registry",
+                "oci",
+                "referrers",
+                "public",
+                "acme/app",
+                "sha256:abc",
+            ],
+            &["bank", "system", "health", "--json"],
+        ];
+
+        for argv in cases {
+            Cli::try_parse_from(*argv).unwrap_or_else(|e| panic!("failed to parse {argv:?}: {e}"));
+        }
+    }
 }

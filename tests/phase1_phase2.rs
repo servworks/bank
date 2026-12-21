@@ -130,8 +130,10 @@ admin-group = "admins"
             nbf: Some(now_s - 5),
             exp: now_s + 3600,
             jti: Some(uuid::Uuid::new_v4().to_string()),
+            groups: Vec::new(),
             servworks: Some(pq::ServworksNamespace {
                 admin,
+                groups: Vec::new(),
                 bank: Some(pq::ServworksBankClaims {
                     caches: serv_caches,
                 }),

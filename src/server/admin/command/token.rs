@@ -7,9 +7,11 @@ use anyhow::{Context, Result, anyhow};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use clap::{Parser, Subcommand, ValueEnum};
 use humantime::Duration;
+use oath::cli::{GlobalArgs, Table, emit_output, print_kv};
 use sea_orm::ActiveValue::Set;
 use sea_orm::{Database, DatabaseConnection, EntityTrait, QueryOrder};
 use serde::Serialize;
+use serde_json::json;
 use tempfile::NamedTempFile;
 
 use crate::server::access::Token;
@@ -52,8 +54,10 @@ pub enum TokenAction {
     /// Create a signed PQ JWS token and record its `jti` in the database ledger.
     Create(Box<TokenCreateArgs>),
     /// List recorded and revoked tokens from the database ledger.
-    List,
+    #[clap(alias = "list")]
+    Ls,
     /// Revoke a token by `jti` (inserts a tombstone even for externally minted `jti`s).
+    #[clap(alias = "rm", alias = "delete")]
     Revoke { jti: String },
 }
 
@@ -154,13 +158,33 @@ fn write_atomic_file(path: &Path, content: &[u8], mode: u32) -> Result<()> {
 }
 
 /// Runs `bank admin token keygen` without requiring a server config file.
-pub fn run_keygen(alg: KeyAlgArg, out: Option<PathBuf>) -> Result<()> {
+pub fn run_keygen(global: &GlobalArgs, alg: KeyAlgArg, out: Option<PathBuf>) -> Result<()> {
     match alg {
         KeyAlgArg::Hs512 => {
             let secret = pq::keygen_hs512();
             if let Some(path) = out {
                 write_atomic_file(&path, format!("{secret}\n").as_bytes(), 0o600)?;
-                eprintln!("Wrote HS512 secret to {}", path.display());
+                let val = json!({
+                    "alg": pq::ALG_HS512,
+                    "path": path.display().to_string(),
+                });
+                emit_output(global, &val, |fmt| {
+                    print_kv(
+                        &[
+                            ("Alg", pq::ALG_HS512.to_owned()),
+                            ("Secret", path.display().to_string()),
+                        ],
+                        fmt,
+                    );
+                })?;
+            } else if global.is_json() {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "alg": pq::ALG_HS512,
+                        "secret": secret,
+                    }))?
+                );
             } else {
                 println!("{secret}");
             }
@@ -171,18 +195,28 @@ pub fn run_keygen(alg: KeyAlgArg, out: Option<PathBuf>) -> Result<()> {
                 let pub_path = PathBuf::from(format!("{}.pub", path.display()));
                 write_atomic_file(&path, format!("{seed}\n").as_bytes(), 0o600)?;
                 write_atomic_file(&pub_path, format!("{pubkey}\n").as_bytes(), 0o644)?;
-                eprintln!(
-                    "Wrote ML-DSA-65 secret to {} and public key to {}",
-                    path.display(),
-                    pub_path.display()
-                );
+                let val = json!({
+                    "alg": pq::ALG_MLDSA65,
+                    "secret_path": path.display().to_string(),
+                    "pubkey_path": pub_path.display().to_string(),
+                });
+                emit_output(global, &val, |fmt| {
+                    print_kv(
+                        &[
+                            ("Alg", pq::ALG_MLDSA65.to_owned()),
+                            ("Secret", path.display().to_string()),
+                            ("Public key", pub_path.display().to_string()),
+                        ],
+                        fmt,
+                    );
+                })?;
             } else {
-                let out = serde_json::json!({
+                let val = json!({
                     "alg": pq::ALG_MLDSA65,
                     "secret": seed,
                     "pubkey": pubkey,
                 });
-                println!("{}", serde_json::to_string_pretty(&out)?);
+                println!("{}", serde_json::to_string_pretty(&val)?);
             }
         }
     }
@@ -243,6 +277,7 @@ pub async fn record_token_in_db(
         permissions_json: Set(permissions_json),
         alg: Set(alg),
         created_by: Set(created_by),
+        parent_jti: Set(None),
         last_used_at: Set(None),
     })
     .exec(db)
@@ -270,6 +305,7 @@ pub async fn revoke_token_in_db(db: &DatabaseConnection, jti: &str) -> Result<()
             permissions_json: Set(None),
             alg: Set(None),
             created_by: Set(None),
+            parent_jti: Set(None),
             last_used_at: Set(None),
         })
         .exec(db)
@@ -278,15 +314,15 @@ pub async fn revoke_token_in_db(db: &DatabaseConnection, jti: &str) -> Result<()
     Ok(())
 }
 
-pub async fn run(config: Config, action: TokenAction, json: bool) -> Result<()> {
+pub async fn run(config: Config, action: TokenAction, global: &GlobalArgs) -> Result<()> {
     match action {
-        TokenAction::Keygen { alg, out } => run_keygen(alg, out),
+        TokenAction::Keygen { alg, out } => run_keygen(global, alg, out),
         TokenAction::Create(args) => {
             let token = build_token_from_args(&args)?;
             if args.dump_claims {
                 println!(
                     "{}",
-                    serde_json::to_string(&token.to_servworks_claims(
+                    serde_json::to_string_pretty(&token.to_servworks_claims(
                         config.resolved_auth.issuer.as_deref(),
                         config.resolved_auth.audiences.as_ref(),
                     ))?
@@ -322,7 +358,7 @@ pub async fn run(config: Config, action: TokenAction, json: bool) -> Result<()> 
             )
             .await?;
 
-            if json {
+            if global.is_json() {
                 let out = TokenCreateOutput {
                     token: encoded,
                     jti,
@@ -330,13 +366,13 @@ pub async fn run(config: Config, action: TokenAction, json: bool) -> Result<()> 
                     sub: args.sub,
                     expires_at: token.expires_at_unix(),
                 };
-                println!("{}", serde_json::to_string(&out)?);
+                println!("{}", serde_json::to_string_pretty(&out)?);
             } else {
                 println!("{encoded}");
             }
             Ok(())
         }
-        TokenAction::List => {
+        TokenAction::Ls => {
             let db = Database::connect(&config.database.url).await?;
             let rows = TokenEntity::find()
                 .order_by_desc(token::Column::CreatedAt)
@@ -355,35 +391,31 @@ pub async fn run(config: Config, action: TokenAction, json: bool) -> Result<()> 
                 })
                 .collect();
 
-            if json {
-                println!("{}", serde_json::to_string(&items)?);
-            } else {
-                for item in items {
+            emit_output(global, &items, |fmt| {
+                let mut t = Table::new(&["JTI", "SUBJECT", "NAME", "STATUS", "EXPIRES"]);
+                for item in &items {
                     let status = if item.revoked { "revoked" } else { "active" };
-                    println!(
-                        "{}\t{}\t{}\t{}\t{}",
-                        item.jti,
-                        item.subject,
-                        item.name,
+                    t.row([
+                        item.jti.as_str(),
+                        item.subject.as_str(),
+                        item.name.as_str(),
                         status,
-                        item.expires_at.as_deref().unwrap_or("-")
-                    );
+                        item.expires_at.as_deref().unwrap_or("-"),
+                    ]);
                 }
-            }
-            Ok(())
+                t.print(fmt);
+            })
         }
         TokenAction::Revoke { jti } => {
             let db = Database::connect(&config.database.url).await?;
             revoke_token_in_db(&db, &jti).await?;
-            if json {
-                println!(
-                    "{}",
-                    serde_json::to_string(&TokenRevokeOutput { jti, revoked: true })?
-                );
-            } else {
-                println!("revoked {jti}");
-            }
-            Ok(())
+            let out = TokenRevokeOutput {
+                jti: jti.clone(),
+                revoked: true,
+            };
+            emit_output(global, &out, |fmt| {
+                print_kv(&[("Revoked", jti)], fmt);
+            })
         }
     }
 }

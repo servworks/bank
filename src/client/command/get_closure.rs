@@ -2,34 +2,37 @@ use std::path::PathBuf;
 
 use anyhow::Result;
 use clap::Parser;
+use oath::cli::{GlobalArgs, emit_output};
+use serde_json::json;
 
-use crate::client::cli::Opts;
 use crate::server::core::nix_store::NixStore;
 
-/// Returns the closure of a store path (test).
-///
-/// This is similar to `nix-store -qR`.
+/// Returns the closure of a store path.
 #[derive(Debug, Parser)]
 pub struct GetClosure {
-    store_path: PathBuf,
+    pub store_path: PathBuf,
 
     /// For derivations, include their outputs.
     #[clap(long)]
-    include_outputs: bool,
+    pub include_outputs: bool,
 }
 
-pub async fn run(opts: Opts) -> Result<()> {
-    let sub = opts.command.as_get_closure().unwrap();
-
+pub async fn run_args(global: &GlobalArgs, sub: GetClosure) -> Result<()> {
     let store = NixStore::connect()?;
     let store_path = store.follow_store_path(&sub.store_path)?;
     let closure = store
         .compute_fs_closure(store_path, false, sub.include_outputs, false)
         .await?;
 
-    for path in &closure {
-        println!("{}", store.get_full_path(path).to_str().unwrap());
-    }
+    let paths: Vec<String> = closure
+        .iter()
+        .map(|p| store.get_full_path(p).to_string_lossy().into_owned())
+        .collect();
 
-    Ok(())
+    let out = json!({ "paths": paths });
+    emit_output(global, &out, |_| {
+        for p in &paths {
+            println!("{p}");
+        }
+    })
 }

@@ -76,6 +76,7 @@ pub struct Token {
     exp: i64,
     jti: Option<String>,
     admin: bool,
+    groups: Vec<String>,
     caches: IndexMap<CacheNamePattern, CachePermission>,
 }
 
@@ -392,6 +393,7 @@ fn verify_rs256_with_pubkey(
         nbf,
         exp,
         jti: verified.jwt_id,
+        groups: Vec::new(),
         servworks: verified.custom.servworks,
         legacy_bank: verified.custom.bank_ns,
     };
@@ -495,6 +497,7 @@ impl Token {
     /// Converts validated `ServworksClaims` into a `Token`.
     pub fn from_servworks_claims(claims: ServworksClaims) -> Self {
         let mut admin = false;
+        let mut groups = claims.groups;
         let mut caches = IndexMap::new();
 
         if let Some(legacy) = claims.legacy_bank {
@@ -507,6 +510,11 @@ impl Token {
         }
         if let Some(sw) = claims.servworks {
             admin = sw.admin;
+            for g in sw.groups {
+                if !groups.contains(&g) {
+                    groups.push(g);
+                }
+            }
             if let Some(bank) = sw.bank {
                 for (pat, perm) in bank.caches {
                     let converted = CachePermission::from(&perm);
@@ -527,6 +535,7 @@ impl Token {
             exp: claims.exp,
             jti: claims.jti,
             admin,
+            groups,
             caches,
         }
     }
@@ -543,6 +552,7 @@ impl Token {
             exp: exp.timestamp(),
             jti: Some(Uuid::new_v4().to_string()),
             admin: false,
+            groups: Vec::new(),
             caches: IndexMap::new(),
         }
     }
@@ -563,8 +573,14 @@ impl Token {
             exp: now + 3600,
             jti: None,
             admin,
+            groups: Vec::new(),
             caches,
         }
+    }
+
+    pub fn with_groups(mut self, groups: Vec<String>) -> Self {
+        self.groups = groups;
+        self
     }
 
     /// Encodes the token using a single `SignatureType`.
@@ -620,6 +636,7 @@ impl Token {
             nbf: self.nbf,
             exp: self.exp,
             jti: self.jti.clone(),
+            groups: self.groups.clone(),
             servworks: Some(self.to_servworks_namespace()),
             legacy_bank: None,
         }
@@ -638,6 +655,7 @@ impl Token {
         };
         ServworksNamespace {
             admin: self.admin,
+            groups: self.groups.clone(),
             bank,
         }
     }
@@ -664,6 +682,10 @@ impl Token {
 
     pub fn expires_at_unix(&self) -> i64 {
         self.exp
+    }
+
+    pub fn groups(&self) -> &[String] {
+        &self.groups
     }
 
     pub fn caches(&self) -> &IndexMap<CacheNamePattern, CachePermission> {
@@ -738,6 +760,16 @@ impl CachePermission {
         self.configure_cache &= limit.configure_cache;
         self.configure_cache_retention &= limit.configure_cache_retention;
         self.destroy_cache &= limit.destroy_cache;
+    }
+
+    pub fn covers(&self, requested: &Self) -> bool {
+        (!requested.pull || self.pull)
+            && (!requested.push || self.push)
+            && (!requested.delete || self.delete)
+            && (!requested.create_cache || self.create_cache)
+            && (!requested.configure_cache || self.configure_cache)
+            && (!requested.configure_cache_retention || self.configure_cache_retention)
+            && (!requested.destroy_cache || self.destroy_cache)
     }
 
     /// Adds implicit grants for public caches.

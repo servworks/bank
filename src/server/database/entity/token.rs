@@ -29,6 +29,8 @@ pub struct Model {
 
     pub created_by: Option<String>,
 
+    pub parent_jti: Option<String>,
+
     pub last_used_at: Option<ChronoDateTimeUtc>,
 }
 

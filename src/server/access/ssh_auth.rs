@@ -24,6 +24,7 @@ pub struct CliLoginGrant {
     pub admin: bool,
     pub caches: IndexMap<CacheNamePattern, CachePermission>,
     pub max_exp: Option<i64>,
+    pub parent_jti: Option<String>,
 }
 
 #[derive(Clone)]
@@ -31,6 +32,7 @@ struct CliLoginScope {
     admin: bool,
     caches: IndexMap<CacheNamePattern, CachePermission>,
     max_exp: Option<i64>,
+    parent_jti: Option<String>,
 }
 
 /// Ephemeral single-use code & challenge store backed by `oath::flows::AuthFlows`.
@@ -58,6 +60,7 @@ impl EphemeralAuthStore {
                 admin: grant.admin,
                 caches: grant.caches,
                 max_exp: grant.max_exp,
+                parent_jti: grant.parent_jti,
             },
         )
     }
@@ -69,6 +72,7 @@ impl EphemeralAuthStore {
             admin: pending.scope.admin,
             caches: pending.scope.caches,
             max_exp: pending.scope.max_exp,
+            parent_jti: pending.scope.parent_jti,
         })
     }
 
@@ -136,6 +140,7 @@ mod tests {
             admin: false,
             caches: IndexMap::new(),
             max_exp: None,
+            parent_jti: None,
         };
         let state = "abcdefghijklmnop".to_string();
         let code = store.create_cli_code(grant, state.clone()).unwrap();
@@ -150,6 +155,7 @@ mod tests {
                     admin: true,
                     caches: IndexMap::new(),
                     max_exp: None,
+                    parent_jti: None,
                 },
                 state.clone(),
             )

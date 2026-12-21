@@ -1,12 +1,13 @@
 //! Cache configuration endpoint.
 
 use anyhow::anyhow;
-use axum::extract::{Extension, Json, Path};
+use axum::extract::{Extension, Json, Path, Query};
 use axum::http::StatusCode;
 use chrono::Utc;
 use sea_orm::ActiveValue::Set;
 use sea_orm::sea_query::{Expr, OnConflict};
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+use serde::Deserialize;
 use tracing::instrument;
 
 use crate::server::blobs::{
@@ -165,20 +166,38 @@ pub(crate) async fn configure_cache(
     }
 }
 
+#[derive(Debug, Default, Deserialize)]
+pub(crate) struct DestroyCacheQuery {
+    #[serde(default)]
+    pub(crate) hard: bool,
+}
+
 #[instrument(skip_all, fields(cache_name))]
 pub(crate) async fn destroy_cache(
     Extension(state): Extension<State>,
     Extension(req_state): Extension<RequestState>,
     Path(cache_name): Path<CacheName>,
+    Query(query): Query<DestroyCacheQuery>,
 ) -> ServerResult<()> {
     let database = state.database().await?;
-    let cache = req_state
-        .auth
-        .auth_cache(database, &cache_name, |cache, permission| {
-            permission.require_destroy_cache()?;
-            Ok(cache)
-        })
-        .await?;
+    let cache = if query.hard {
+        let perm = req_state.auth.get_permission_for_cache(&cache_name, false);
+        perm.require_destroy_cache()?;
+        Cache::find()
+            .filter(cache::Column::Name.eq(cache_name.as_str()))
+            .one(database)
+            .await
+            .map_err(ServerError::database_error)?
+            .ok_or(ErrorKind::NoSuchCache)?
+    } else {
+        req_state
+            .auth
+            .auth_cache(database, &cache_name, |cache, permission| {
+                permission.require_destroy_cache()?;
+                Ok(cache)
+            })
+            .await?
+    };
 
     // Release staged chunk holders from any active upload sessions of this cache before deletion.
     let sessions = UploadSession::find()
@@ -194,8 +213,8 @@ pub(crate) async fn destroy_cache(
         }
     }
 
-    if state.config.soft_delete_caches {
-        // Perform soft deletion
+    let soft_delete = state.config.soft_delete_caches && !query.hard;
+    if soft_delete {
         let deletion = Cache::update_many()
             .col_expr(cache::Column::DeletedAt, Expr::value(Some(Utc::now())))
             .filter(cache::Column::Id.eq(cache.id))
@@ -205,22 +224,18 @@ pub(crate) async fn destroy_cache(
             .map_err(ServerError::database_error)?;
 
         if deletion.rows_affected == 0 {
-            // Someone raced to (soft) delete the cache before us
             Err(ErrorKind::NoSuchCache.into())
         } else {
             Ok(())
         }
     } else {
-        // Perform hard deletion
         let deletion = Cache::delete_many()
             .filter(cache::Column::Id.eq(cache.id))
-            .filter(cache::Column::DeletedAt.is_null()) // don't operate on soft-deleted caches
             .exec(database)
             .await
             .map_err(ServerError::database_error)?;
 
         if deletion.rows_affected == 0 {
-            // Someone raced to (soft) delete the cache before us
             Err(ErrorKind::NoSuchCache.into())
         } else {
             Ok(())

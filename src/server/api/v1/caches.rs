@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use axum::{
     Json, Router,
     extract::{Extension, Path, Query},
-    routing::{get, post},
+    routing::{delete, get, post},
 };
 use chrono::Utc;
 use sea_orm::sea_query::Expr;
@@ -21,6 +21,10 @@ use crate::server::{RequestState, State};
 pub(crate) fn get_router() -> Router {
     Router::new()
         .route("/api/v1/caches", get(list_caches))
+        .route(
+            "/api/v1/caches/{cache}",
+            delete(crate::server::api::v1::cache_config::destroy_cache),
+        )
         .route("/api/v1/caches/{cache}/restore", post(restore_cache))
         .route("/api/v1/caches/{cache}/stats", get(cache_stats))
         .route("/api/v1/stats", get(global_stats))

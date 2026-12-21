@@ -43,6 +43,8 @@ pub struct ServworksClaims {
     pub exp: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub jti: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<String>,
     #[serde(
         rename = "https://jwt.servworks.dev/v1",
         skip_serializing_if = "Option::is_none"
@@ -60,6 +62,8 @@ pub struct ServworksClaims {
 pub struct ServworksNamespace {
     #[serde(default)]
     pub admin: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bank: Option<ServworksBankClaims>,
 }
@@ -253,6 +257,23 @@ fn to_oath_claims(claims: &ServworksClaims) -> Result<oath::token::Claims> {
     let mut servworks = oath::claims::ServworksClaims::default();
     if let Some(ref sw) = claims.servworks {
         servworks.admin = sw.admin;
+        let mut all_groups = claims.groups.clone();
+        for g in &sw.groups {
+            if !all_groups.contains(g) {
+                all_groups.push(g.clone());
+            }
+        }
+        if !all_groups.is_empty() {
+            servworks.extra.insert(
+                "groups".to_string(),
+                serde_json::Value::Array(
+                    all_groups
+                        .into_iter()
+                        .map(serde_json::Value::String)
+                        .collect(),
+                ),
+            );
+        }
         if let Some(ref bank) = sw.bank {
             let needs_granular = bank
                 .caches
@@ -576,8 +597,10 @@ mod tests {
             nbf: Some(1763308800),
             exp: 4102444800,
             jti: Some("test-jti-1".to_string()),
+            groups: Vec::new(),
             servworks: Some(ServworksNamespace {
                 admin: true,
+                groups: Vec::new(),
                 bank: None,
             }),
             legacy_bank: None,
@@ -650,6 +673,7 @@ mod tests {
             nbf: Some(200),
             exp: 150,
             jti: None,
+            groups: Vec::new(),
             servworks: Some(ServworksNamespace::default()),
             legacy_bank: None,
         };

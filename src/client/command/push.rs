@@ -5,12 +5,12 @@ use std::sync::Arc;
 use anyhow::{Result, anyhow};
 use clap::Parser;
 use indicatif::MultiProgress;
+use oath::cli::{GlobalArgs, emit_output};
+use serde_json::json;
 use tokio::io::{self, AsyncBufReadExt, BufReader};
 
-use crate::client::api::ApiClient;
 use crate::client::cache::{CacheName, CacheRef, ServerName};
-use crate::client::cli::Opts;
-use crate::client::config::Config;
+use crate::client::config::api_client_for_cache;
 use crate::client::push::{PushConfig, PushSessionConfig, Pusher};
 use crate::server::core::nix_store::NixStore;
 
@@ -135,26 +135,17 @@ impl PushContext {
     }
 }
 
-pub async fn run(opts: Opts) -> Result<()> {
-    let sub = opts.command.as_push().unwrap();
+pub async fn run_args(global: &GlobalArgs, sub: Push) -> Result<()> {
     if sub.jobs == 0 {
         return Err(anyhow!("The number of jobs cannot be 0"));
     }
 
-    let config = Config::load_from(opts.config.as_deref())?;
-
     let store = Arc::new(NixStore::connect()?);
+    let (server_name, _, mut api, cache_name) = api_client_for_cache(global, &sub.cache).await?;
 
-    let (server_name, server, cache_name) =
-        config.resolve_cache_with_overrides(&sub.cache, opts.server.as_ref())?;
-
-    let mut api = ApiClient::from_server_config(server)?;
-
-    // Confirm remote cache validity, query cache config
     let cache_config = api.get_cache_config(&cache_name).await?;
 
     if let Some(api_endpoint) = &cache_config.api_endpoint {
-        // Use delegated API endpoint
         api.set_endpoint(api_endpoint)?;
     }
 
@@ -193,6 +184,15 @@ pub async fn run(opts: Opts) -> Result<()> {
         push_ctx.push_stdin().await?;
     } else {
         push_ctx.push_static(sub.paths.clone()).await?;
+    }
+
+    if global.is_json() {
+        let out = json!({
+            "pushed": true,
+            "cache": cache_name.as_str(),
+            "server": server_name.as_str(),
+        });
+        emit_output(global, &out, |_| {})?;
     }
 
     Ok(())

@@ -25,6 +25,10 @@ pub struct Model {
 
     pub admin: bool,
 
+    pub parent_jti: Option<String>,
+
+    pub expires_at: Option<ChronoDateTimeUtc>,
+
     pub created_at: ChronoDateTimeUtc,
 }
 

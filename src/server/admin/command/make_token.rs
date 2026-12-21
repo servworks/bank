@@ -2,7 +2,9 @@ use anyhow::{Context, Result};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use clap::Parser;
 use humantime::Duration;
+use oath::cli::GlobalArgs;
 use sea_orm::Database;
+use serde_json::json;
 
 use crate::server::access::Token;
 use crate::server::admin::command::token::{KeyAlgArg, record_token_in_db};
@@ -71,7 +73,7 @@ macro_rules! grant_permissions {
     };
 }
 
-pub async fn run(config: Config, sub: MakeToken) -> Result<()> {
+pub async fn run(config: Config, sub: MakeToken, global: &GlobalArgs) -> Result<()> {
     let duration = ChronoDuration::from_std(sub.validity.into())?;
     let exp = Utc::now()
         .checked_add_signed(duration)
@@ -130,7 +132,20 @@ pub async fn run(config: Config, sub: MakeToken) -> Result<()> {
             .context("failed to record token in database")?;
         }
 
-        println!("{encoded_token}");
+        if global.is_json() {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "token": encoded_token,
+                    "jti": token.jti(),
+                    "alg": alg,
+                    "sub": sub.sub,
+                    "expires_at": token.expires_at_unix(),
+                }))?
+            );
+        } else {
+            println!("{encoded_token}");
+        }
     }
 
     Ok(())

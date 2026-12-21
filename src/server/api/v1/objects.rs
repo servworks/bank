@@ -576,6 +576,8 @@ struct PruneCacheRequest {
     dry_run: bool,
     #[serde(default)]
     min_age_hours: Option<i64>,
+    #[serde(default)]
+    older_than: Option<String>,
 }
 
 async fn prune_cache(
@@ -603,10 +605,17 @@ async fn prune_cache(
         .await
         .map_err(ServerError::database_error)?;
 
-    let cutoff = req
-        .min_age_hours
-        .filter(|h| *h > 0)
-        .map(|h| Utc::now() - ChronoDuration::hours(h));
+    let cutoff = if let Some(h) = req.min_age_hours.filter(|h| *h > 0) {
+        Some(Utc::now() - ChronoDuration::hours(h))
+    } else if let Some(ref raw) = req.older_than {
+        let std_dur = humantime::parse_duration(raw)
+            .map_err(|e| ErrorKind::RequestError(anyhow!("invalid older_than {raw:?}: {e}")))?;
+        let d = ChronoDuration::from_std(std_dur)
+            .map_err(|e| ErrorKind::RequestError(anyhow!("older_than out of range: {e}")))?;
+        Some(Utc::now() - d)
+    } else {
+        None
+    };
 
     let mut pinned_kept_count: usize = 0;
     let mut bytes_reclaimed: i64 = 0;

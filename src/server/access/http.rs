@@ -1,5 +1,6 @@
 //! HTTP middlewares for access control.
 
+use std::collections::HashSet;
 use std::net::SocketAddr;
 
 use axum::{
@@ -170,7 +171,9 @@ fn proxy_token_from_request(req: &Request, proxy: &ResolvedProxyAuth) -> Result<
         }
     }
 
-    Ok(Some(Token::from_proxy(id.sub, id.admin, caches)))
+    Ok(Some(
+        Token::from_proxy(id.sub, id.admin, caches).with_groups(id.groups),
+    ))
 }
 
 fn auth_error_response(is_oci: bool, err: ServerError) -> Response {
@@ -179,6 +182,31 @@ fn auth_error_response(is_oci: bool, err: ServerError) -> Response {
     } else {
         err.into_response()
     }
+}
+
+pub async fn is_jti_revoked_chain(db: &DatabaseConnection, start_jti: &str) -> ServerResult<bool> {
+    let mut visited = HashSet::new();
+    let mut current = Some(start_jti.to_owned());
+    for _ in 0..16 {
+        let Some(jti) = current else {
+            return Ok(false);
+        };
+        if !visited.insert(jti.clone()) {
+            return Ok(false);
+        }
+        let Some(row) = TokenEntity::find_by_id(jti)
+            .one(db)
+            .await
+            .map_err(ServerError::database_error)?
+        else {
+            return Ok(false);
+        };
+        if row.revoked {
+            return Ok(true);
+        }
+        current = row.parent_jti;
+    }
+    Ok(false)
 }
 
 /// Applies strict `Authorization` JWS auth, falling back to `[auth.proxy]` only when no
@@ -227,7 +255,20 @@ pub async fn apply_auth(req: Request, next: Next) -> Response {
                     tracing::debug!("Rejecting revoked token jti={jti}");
                     return auth_error_response(is_oci, ServerError::from(ErrorKind::Unauthorized));
                 }
-                Ok(Some(_)) => {
+                Ok(Some(row)) => {
+                    if let Some(ref pj) = row.parent_jti {
+                        match is_jti_revoked_chain(db, pj).await {
+                            Ok(true) => {
+                                tracing::debug!("Rejecting token with revoked parent jti={pj}");
+                                return auth_error_response(
+                                    is_oci,
+                                    ServerError::from(ErrorKind::Unauthorized),
+                                );
+                            }
+                            Ok(false) => {}
+                            Err(e) => return auth_error_response(is_oci, e),
+                        }
+                    }
                     let _ = TokenEntity::update_many()
                         .col_expr(token::Column::LastUsedAt, Expr::value(Some(Utc::now())))
                         .filter(token::Column::Jti.eq(jti))

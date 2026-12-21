@@ -235,6 +235,7 @@ async fn create_token(
         permissions_json: Set(Some(permissions_json)),
         alg: Set(Some(alg.to_string())),
         created_by: Set(created_by.clone()),
+        parent_jti: Set(None),
         last_used_at: Set(None),
     })
     .exec(db)
@@ -387,6 +388,7 @@ async fn rotate_token(
         permissions_json: Set(Some(permissions_json)),
         alg: Set(Some(alg.to_string())),
         created_by: Set(created_by.clone()),
+        parent_jti: Set(None),
         last_used_at: Set(None),
     })
     .exec(&txn)

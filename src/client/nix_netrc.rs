@@ -8,14 +8,14 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::fs::Permissions;
-use std::os::unix::fs::PermissionsExt;
+use std::fs::{self as std_fs, Permissions};
+use std::io::Write;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-use anyhow::{Result, anyhow};
-use tokio::fs::{self, OpenOptions};
-use tokio::io::AsyncWriteExt;
-use xdg::BaseDirectories;
+use anyhow::{Context, Result, anyhow};
+use tempfile::NamedTempFile;
+use tokio::fs;
 
 /// The permission the configuration file should have.
 const FILE_MODE: u32 = 0o600;
@@ -43,10 +43,16 @@ struct Machine {
 }
 
 impl NixNetrc {
-    pub async fn load() -> Result<Self> {
-        let nix_base = BaseDirectories::with_prefix("nix");
-        let path = nix_base.place_config_file("netrc")?;
+    pub fn default_path() -> Result<PathBuf> {
+        Ok(oath::credentials::app_state_dir("bank")?.join("netrc"))
+    }
 
+    pub async fn load() -> Result<Self> {
+        let path = Self::default_path()?;
+        Self::load_from(path).await
+    }
+
+    pub async fn load_from(path: PathBuf) -> Result<Self> {
         let machines = if path.exists() {
             let content = fs::read_to_string(&path).await?;
             parse_machines(&content)?
@@ -65,32 +71,36 @@ impl NixNetrc {
         self.path.as_deref()
     }
 
-    /// Saves the modified configuration file.
+    /// Saves the netrc file atomically with `0600` permissions in `$XDG_STATE_HOME/bank/`.
     pub async fn save(&self) -> Result<()> {
-        if let Some(path) = &self.path {
-            let mut content = String::new();
-            serialize_machines(&mut content, &self.machines)?;
-
-            // This isn't atomic, so some other process might chmod it
-            // to something else before we write. We don't handle this case.
-            if path.exists() {
-                let permissions = Permissions::from_mode(FILE_MODE);
-                fs::set_permissions(path, permissions).await?;
-            }
-
-            let mut file = OpenOptions::new()
-                .create(true)
-                .truncate(true)
-                .write(true)
-                .mode(FILE_MODE)
-                .open(path)
-                .await?;
-
-            file.write_all(content.as_bytes()).await?;
+        let Some(path) = &self.path else {
+            return Err(anyhow!("Don't know how to save the netrc"));
+        };
+        let mut content = String::new();
+        serialize_machines(&mut content, &self.machines)?;
+        let path = path.clone();
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            let parent = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            std_fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(parent)
+                .with_context(|| format!("creating netrc state dir {}", parent.display()))?;
+            let mut tmp = NamedTempFile::new_in(parent)
+                .with_context(|| format!("creating temp netrc in {}", parent.display()))?;
+            tmp.as_file()
+                .set_permissions(Permissions::from_mode(FILE_MODE))?;
+            tmp.write_all(content.as_bytes())?;
+            tmp.as_file().sync_all()?;
+            tmp.persist(&path)
+                .map_err(|e| anyhow!("persisting {}: {}", path.display(), e.error))?;
             Ok(())
-        } else {
-            Err(anyhow!("Don't know how to save the netrc"))
-        }
+        })
+        .await??;
+        Ok(())
     }
 
     /// Adds a token as a password.

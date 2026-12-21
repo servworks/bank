@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use anyhow::{Result, anyhow, bail};
 use chrono::{Duration, Utc};
 use clap::{Parser, Subcommand};
+use oath::cli::{GlobalArgs, Table, emit_output, print_kv};
 use sea_orm::ActiveValue::Set;
 use sea_orm::sea_query::{Expr, OnConflict};
 use sea_orm::{
@@ -36,7 +37,8 @@ pub struct CacheCmd {
 #[derive(Debug, Subcommand)]
 pub enum CacheAction {
     /// List active caches with public keys, object counts, and total NAR sizes.
-    List,
+    #[clap(alias = "list")]
+    Ls,
     /// Create a new binary cache with a generated signing keypair.
     Create {
         name: String,
@@ -50,7 +52,8 @@ pub enum CacheAction {
         upstream_cache_key_names: Vec<String>,
     },
     /// Update configuration fields on an existing cache.
-    Configure {
+    #[clap(alias = "configure", alias = "set", alias = "update")]
+    Edit {
         name: String,
         #[clap(long)]
         public: Option<bool>,
@@ -68,7 +71,8 @@ pub enum CacheAction {
         regenerate_keypair: bool,
     },
     /// Delete an existing cache (soft-delete when configured, unless --hard is set).
-    Destroy {
+    #[clap(alias = "destroy", alias = "delete", alias = "remove")]
+    Rm {
         name: String,
         #[clap(long, default_value_t = false)]
         hard: bool,
@@ -84,13 +88,15 @@ pub struct ObjectCmd {
 #[derive(Debug, Subcommand)]
 pub enum ObjectAction {
     /// List store paths in a cache with NAR sizes and references.
-    List {
+    #[clap(alias = "list")]
+    Ls {
         cache: String,
         #[clap(long)]
         search: Option<String>,
     },
     /// Delete one store path from a cache.
-    Delete { cache: String, store_path: String },
+    #[clap(alias = "delete", alias = "remove")]
+    Rm { cache: String, store_path: String },
     /// Prune unpinned objects older than min-age-hours while preserving pinned closures.
     Prune {
         cache: String,
@@ -446,24 +452,23 @@ async fn destroy_cache_db(
     })
 }
 
-pub async fn run_cache(config: Config, cmd: CacheCmd, json: bool) -> Result<()> {
+pub async fn run_cache(config: Config, cmd: CacheCmd, global: &GlobalArgs) -> Result<()> {
     let db = connect(&config).await?;
     match cmd.action {
-        CacheAction::List => {
+        CacheAction::Ls => {
             let out = list_caches_db(&db).await?;
-            if json {
-                println!("{}", serde_json::to_string(&out)?);
-            } else {
-                for c in out {
-                    println!(
-                        "{}\t{}\t{} paths\t{} bytes",
-                        c.name,
+            emit_output(global, &out, |fmt| {
+                let mut t = Table::new(&["NAME", "VISIBILITY", "PATHS", "BYTES"]);
+                for c in &out {
+                    t.row([
+                        c.name.as_str(),
                         if c.is_public { "public" } else { "private" },
-                        c.path_count,
-                        c.total_size_bytes
-                    );
+                        &c.path_count.to_string(),
+                        &c.total_size_bytes.to_string(),
+                    ]);
                 }
-            }
+                t.print(fmt);
+            })?;
         }
         CacheAction::Create {
             name,
@@ -481,18 +486,21 @@ pub async fn run_cache(config: Config, cmd: CacheCmd, json: bool) -> Result<()> 
                 upstream_cache_key_names,
             )
             .await?;
-            if json {
-                println!("{}", serde_json::to_string(&info)?);
-            } else {
-                println!(
-                    "created {}\t{}\t{}",
-                    info.name,
-                    if info.is_public { "public" } else { "private" },
-                    info.public_key
+            emit_output(global, &info, |fmt| {
+                print_kv(
+                    &[
+                        ("Cache", info.name.clone()),
+                        (
+                            "Visibility",
+                            if info.is_public { "public" } else { "private" }.to_owned(),
+                        ),
+                        ("Public key", info.public_key.clone()),
+                    ],
+                    fmt,
                 );
-            }
+            })?;
         }
-        CacheAction::Configure {
+        CacheAction::Edit {
             name,
             public,
             store_dir,
@@ -516,29 +524,35 @@ pub async fn run_cache(config: Config, cmd: CacheCmd, json: bool) -> Result<()> 
                 },
             )
             .await?;
-            if json {
-                println!("{}", serde_json::to_string(&info)?);
-            } else {
-                println!(
-                    "updated {}\t{}\tpriority={}",
-                    info.name,
-                    if info.is_public { "public" } else { "private" },
-                    info.priority
+            emit_output(global, &info, |fmt| {
+                print_kv(
+                    &[
+                        ("Cache", info.name.clone()),
+                        (
+                            "Visibility",
+                            if info.is_public { "public" } else { "private" }.to_owned(),
+                        ),
+                        ("Priority", info.priority.to_string()),
+                    ],
+                    fmt,
                 );
-            }
+            })?;
         }
-        CacheAction::Destroy { name, hard } => {
+        CacheAction::Rm { name, hard } => {
             let soft = config.soft_delete_caches && !hard;
             let info = destroy_cache_db(&db, &name, soft).await?;
-            if json {
-                println!("{}", serde_json::to_string(&info)?);
-            } else {
-                println!(
-                    "deleted {} ({})",
-                    info.name,
-                    if info.soft_deleted { "soft" } else { "hard" }
+            emit_output(global, &info, |fmt| {
+                print_kv(
+                    &[
+                        ("Deleted", info.name.clone()),
+                        (
+                            "Mode",
+                            if info.soft_deleted { "soft" } else { "hard" }.to_owned(),
+                        ),
+                    ],
+                    fmt,
                 );
-            }
+            })?;
         }
     }
     Ok(())
@@ -705,32 +719,41 @@ async fn prune_objects_db(
     })
 }
 
-pub async fn run_object(config: Config, cmd: ObjectCmd, json: bool) -> Result<()> {
+pub async fn run_object(config: Config, cmd: ObjectCmd, global: &GlobalArgs) -> Result<()> {
     let db = connect(&config).await?;
     match cmd.action {
-        ObjectAction::List {
+        ObjectAction::Ls {
             cache: cache_name,
             search,
         } => {
             let out = list_objects_db(&db, &cache_name, search.as_deref()).await?;
-            if json {
-                println!("{}", serde_json::to_string(&out)?);
-            } else {
-                for o in out {
-                    println!("{}\t{}\t{}", o.store_path, o.nar_size_bytes, o.created_at);
+            emit_output(global, &out, |fmt| {
+                let mut t = Table::new(&["STORE PATH", "NAR BYTES", "CREATED AT"]);
+                for o in &out {
+                    t.row([
+                        o.store_path.as_str(),
+                        &o.nar_size_bytes.to_string(),
+                        o.created_at.as_str(),
+                    ]);
                 }
-            }
+                t.print(fmt);
+            })?;
         }
-        ObjectAction::Delete {
+        ObjectAction::Rm {
             cache: cache_name,
             store_path,
         } => {
             let info = delete_object_db(&db, &cache_name, &store_path).await?;
-            if json {
-                println!("{}", serde_json::to_string(&info)?);
-            } else {
-                println!("deleted {} object(s)", info.deleted);
-            }
+            emit_output(global, &info, |fmt| {
+                print_kv(
+                    &[
+                        ("Cache", info.cache.clone()),
+                        ("Store path", info.store_path.clone()),
+                        ("Deleted", info.deleted.to_string()),
+                    ],
+                    fmt,
+                );
+            })?;
         }
         ObjectAction::Prune {
             cache: cache_name,
@@ -770,16 +793,17 @@ pub async fn run_object(config: Config, cmd: ObjectCmd, json: bool) -> Result<()
             };
             let info =
                 prune_objects_db(&db, &cache_name, &pinned_paths, min_age_hours, dry_run).await?;
-            if json {
-                println!("{}", serde_json::to_string(&info)?);
-            } else if info.kept == 0 && info.deleted == 0 {
-                println!("no pins match cache {}; skipping prune", info.cache);
-            } else {
-                println!(
-                    "pruned {} object(s) from {} (kept {})",
-                    info.deleted, info.cache, info.kept
+            emit_output(global, &info, |fmt| {
+                print_kv(
+                    &[
+                        ("Cache", info.cache.clone()),
+                        ("Dry run", info.dry_run.to_string()),
+                        ("Kept", info.kept.to_string()),
+                        ("Deleted", info.deleted.to_string()),
+                    ],
+                    fmt,
                 );
-            }
+            })?;
         }
     }
     Ok(())
@@ -896,26 +920,27 @@ async fn stats_db(db: &DatabaseConnection) -> Result<StatsInfo> {
     })
 }
 
-pub async fn run_stats(config: Config, _cmd: StatsCmd, json: bool) -> Result<()> {
+pub async fn run_stats(config: Config, _cmd: StatsCmd, global: &GlobalArgs) -> Result<()> {
     let db = connect(&config).await?;
     let info = stats_db(&db).await?;
-    if json {
-        println!("{}", serde_json::to_string(&info)?);
-    } else {
-        println!(
-            "stored={} bytes valid_chunks={} deleted_chunks={} nars={} blobs={} artifacts={} pins={} lfs={} oci={}",
-            info.stored_bytes,
-            info.valid_chunks,
-            info.deleted_chunks,
-            info.nar_count,
-            info.blob_count,
-            info.artifact_count,
-            info.pin_count,
-            info.lfs_object_count,
-            info.oci_manifest_count,
+    emit_output(global, &info, |fmt| {
+        print_kv(
+            &[
+                ("Stored bytes", info.stored_bytes.to_string()),
+                ("Valid chunks", info.valid_chunks.to_string()),
+                ("Deleted chunks", info.deleted_chunks.to_string()),
+                ("NARs", info.nar_count.to_string()),
+                ("NAR bytes", info.nar_size_bytes.to_string()),
+                ("Blobs", info.blob_count.to_string()),
+                ("Blob bytes", info.blob_size_bytes.to_string()),
+                ("Artifacts", info.artifact_count.to_string()),
+                ("Pins", info.pin_count.to_string()),
+                ("LFS objects", info.lfs_object_count.to_string()),
+                ("OCI manifests", info.oci_manifest_count.to_string()),
+            ],
+            fmt,
         );
-    }
-    Ok(())
+    })
 }
 
 #[cfg(test)]

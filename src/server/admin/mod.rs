@@ -1,9 +1,9 @@
 pub mod command;
 
-use std::path::PathBuf;
-
 use anyhow::Result;
 use clap::Subcommand;
+use oath::cli::{GlobalArgs, emit_output, print_kv};
+use serde_json::json;
 
 use crate::server::{config, gc, run_migrations};
 use command::inspect::{self, CacheCmd, ObjectCmd, StatsCmd};
@@ -15,6 +15,7 @@ pub enum AdminCommand {
     /// Generate, create, list, or revoke PQ JWS tokens.
     Token(TokenCmd),
     /// Generate a new token (legacy alias for `token create`).
+    #[clap(hide = true)]
     MakeToken(MakeToken),
     /// Create, configure, inspect, or destroy caches.
     Cache(CacheCmd),
@@ -38,27 +39,44 @@ pub enum DbCommand {
     Migrate,
 }
 
-pub async fn run(config_path: Option<PathBuf>, json: bool, command: AdminCommand) -> Result<()> {
+pub async fn run(global: &GlobalArgs, command: AdminCommand) -> Result<()> {
     if let AdminCommand::Token(TokenCmd {
         action: TokenAction::Keygen { alg, out },
     }) = command
     {
-        return token::run_keygen(alg, out);
+        return token::run_keygen(global, alg, out);
     }
 
-    let config = config::load_config(config_path.as_deref(), false).await?;
+    let config = config::load_config(global.config.as_deref(), false).await?;
 
     match command {
-        AdminCommand::Token(cmd) => token::run(config, cmd.action, json).await?,
-        AdminCommand::MakeToken(cmd) => make_token::run(config, cmd).await?,
-        AdminCommand::Cache(cmd) => inspect::run_cache(config, cmd, json).await?,
-        AdminCommand::Object(cmd) => inspect::run_object(config, cmd, json).await?,
-        AdminCommand::Stats(cmd) => inspect::run_stats(config, cmd, json).await?,
+        AdminCommand::Token(cmd) => token::run(config, cmd.action, global).await?,
+        AdminCommand::MakeToken(cmd) => make_token::run(config, cmd, global).await?,
+        AdminCommand::Cache(cmd) => inspect::run_cache(config, cmd, global).await?,
+        AdminCommand::Object(cmd) => inspect::run_object(config, cmd, global).await?,
+        AdminCommand::Stats(cmd) => inspect::run_stats(config, cmd, global).await?,
         AdminCommand::Db {
             command: DbCommand::Migrate,
-        } => run_migrations(config).await?,
-        AdminCommand::Gc => gc::run_garbage_collection_once(config).await?,
-        AdminCommand::CheckConfig => println!("configuration is valid"),
+        } => {
+            run_migrations(config).await?;
+            let out = json!({ "migrated": true });
+            emit_output(global, &out, |fmt| {
+                print_kv(&[("Status", "migrations applied".to_owned())], fmt);
+            })?;
+        }
+        AdminCommand::Gc => {
+            gc::run_garbage_collection_once(config).await?;
+            let out = json!({ "gc": "ok" });
+            emit_output(global, &out, |fmt| {
+                print_kv(&[("GC", "completed".to_owned())], fmt);
+            })?;
+        }
+        AdminCommand::CheckConfig => {
+            let out = json!({ "valid": true });
+            emit_output(global, &out, |fmt| {
+                print_kv(&[("Config", "valid".to_owned())], fmt);
+            })?;
+        }
     }
 
     Ok(())

@@ -70,6 +70,10 @@ pub fn openapi_schema() -> Value {
             json!({ "get": { "summary": "List visible caches with SQL-aggregated counts and storage stats", "tags": ["caches"] } }),
         ),
         (
+            "/api/v1/caches/{cache}",
+            json!({ "delete": { "summary": "Destroy a cache (soft-delete by default, ?hard=true for hard delete)", "tags": ["caches"] } }),
+        ),
+        (
             "/api/v1/caches/{cache}/restore",
             json!({ "post": { "summary": "Restore a soft-deleted cache", "tags": ["caches"] } }),
         ),

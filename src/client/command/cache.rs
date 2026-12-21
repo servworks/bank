@@ -2,12 +2,11 @@ use anyhow::{Result, anyhow};
 use clap::{Parser, Subcommand};
 use dialoguer::Input;
 use humantime::Duration;
-use serde_json::json;
+use oath::cli::{GlobalArgs, Table, emit_output, print_kv};
+use serde_json::{Value, json};
 
-use crate::client::api::ApiClient;
 use crate::client::cache::CacheRef;
-use crate::client::cli::Opts;
-use crate::client::config::Config;
+use crate::client::config::{api_client_for_cache, api_client_for_global};
 use crate::server::core::api::v1::cache_config::{
     CacheConfig, CreateCacheRequest, KeypairConfig, RetentionPeriodConfig,
 };
@@ -16,53 +15,67 @@ use crate::server::core::api::v1::cache_config::{
 #[derive(Debug, Parser)]
 pub struct Cache {
     #[clap(subcommand)]
-    command: Command,
+    pub command: CacheCommand,
 }
 
 #[derive(Debug, Subcommand)]
-enum Command {
-    Create(Create),
-    Configure(Configure),
-    Destroy(Destroy),
-    Info(Info),
+pub enum CacheCommand {
     /// List visible caches with SQL-aggregated counts and storage stats.
-    List(ListCaches),
-    /// Show detailed storage, deduplication, download, and upstream stats for a cache.
-    Stats(CacheStats),
+    #[clap(alias = "list")]
+    Ls(ListCaches),
+    /// Show the current configuration of a cache.
+    #[clap(alias = "info", alias = "get")]
+    Show(Info),
+    /// Create a cache.
+    #[clap(alias = "add", alias = "new")]
+    Create(Create),
+    /// Edit configuration of a cache.
+    #[clap(alias = "configure", alias = "set", alias = "update")]
+    Edit(Configure),
+    /// Destroy a cache (soft-delete by default; pass `--hard` for immediate deletion).
+    #[clap(alias = "destroy", alias = "delete", alias = "remove")]
+    Rm(Destroy),
     /// Restore a soft-deleted cache before GC purges it.
     Restore(RestoreCache),
+    /// Show detailed storage, deduplication, download, and upstream stats for a cache.
+    Stats(CacheStats),
     /// Manage upstream pull-through binary caches and pre-warming.
     Upstream(UpstreamCmd),
 }
 
 #[derive(Debug, Clone, Parser)]
-struct ListCaches {
+pub struct ListCaches {
     /// Include soft-deleted caches (admin only).
     #[clap(long)]
-    include_deleted: bool,
+    pub include_deleted: bool,
 }
 
 #[derive(Debug, Clone, Parser)]
-struct CacheStats {
-    cache: CacheRef,
+pub struct CacheStats {
+    pub cache: CacheRef,
 }
 
 #[derive(Debug, Clone, Parser)]
-struct RestoreCache {
-    cache: CacheRef,
+pub struct RestoreCache {
+    pub cache: CacheRef,
 }
 
 #[derive(Debug, Clone, Parser)]
-struct UpstreamCmd {
+pub struct UpstreamCmd {
     #[clap(subcommand)]
-    action: UpstreamAction,
+    pub action: UpstreamAction,
 }
 
 #[derive(Debug, Clone, Subcommand)]
-enum UpstreamAction {
+pub enum UpstreamAction {
     /// List configured upstream binary caches.
-    List { cache: CacheRef },
+    #[clap(alias = "list")]
+    Ls { cache: CacheRef },
+    /// Show details of a configured upstream binary cache.
+    #[clap(alias = "get", alias = "info")]
+    Show { cache: CacheRef, id: i64 },
     /// Add an upstream Nix binary cache.
+    #[clap(alias = "create")]
     Add {
         cache: CacheRef,
         url: String,
@@ -78,6 +91,7 @@ enum UpstreamAction {
         mirror_mode: String,
     },
     /// Edit an existing upstream binary cache.
+    #[clap(alias = "set", alias = "update")]
     Edit {
         cache: CacheRef,
         id: i64,
@@ -97,6 +111,7 @@ enum UpstreamAction {
         mirror_mode: Option<String>,
     },
     /// Delete an upstream binary cache.
+    #[clap(alias = "delete", alias = "remove")]
     Rm { cache: CacheRef, id: i64 },
     /// Pre-warm store paths (or closures) from an upstream binary cache.
     Prewarm {
@@ -107,239 +122,106 @@ enum UpstreamAction {
         #[clap(required = true)]
         store_paths: Vec<String>,
     },
+    /// Show status of an upstream pre-warm job.
+    PrewarmStatus {
+        cache: CacheRef,
+        id: i64,
+        job_id: String,
+    },
 }
 
-/// Create a cache.
-///
-/// You need the `create_cache` permission on the cache that
-/// you are creating.
 #[derive(Debug, Clone, Parser)]
-struct Create {
-    /// Name of the cache to create.
-    ///
-    /// This can be either `servername:cachename` or `cachename`
-    /// when using the default server.
-    cache: CacheRef,
-
+pub struct Create {
+    /// Name of the cache to create (`servername:cachename` or `cachename`).
+    pub cache: CacheRef,
     /// Make the cache public.
-    ///
-    /// Public caches can be pulled from by anyone without
-    /// a token. Only those with the `push` permission can push.
-    ///
-    /// By default, caches are private.
     #[clap(long)]
-    public: bool,
-
+    pub public: bool,
     /// The Nix store path this binary cache uses.
-    ///
-    /// You probably don't want to change this. Changing
-    /// this can make your cache unusable.
     #[clap(long, hide = true, default_value = "/nix/store")]
-    store_dir: String,
-
+    pub store_dir: String,
     /// The priority of the binary cache.
-    ///
-    /// A lower number denotes a higher priority.
-    /// <https://cache.nixos.org> has a priority of 40.
     #[clap(long, default_value = "41")]
-    priority: i32,
-
-    /// The signing key name of an upstream cache.
-    ///
-    /// When pushing to the cache, paths signed with this key
-    /// will be skipped by default. Specify this flag multiple
-    /// times to add multiple key names.
+    pub priority: i32,
+    /// Signing key name of an upstream cache.
     #[clap(
         name = "NAME",
         long = "upstream-cache-key-name",
         default_value = "cache.nixos.org-1"
     )]
-    upstream_cache_key_names: Vec<String>,
-
+    pub upstream_cache_key_names: Vec<String>,
     /// Set the retention period of the cache.
     #[clap(long, value_name = "PERIOD")]
-    retention_period: Option<Duration>,
-
+    pub retention_period: Option<Duration>,
     /// Set the storage quota of the cache in bytes (e.g., 1073741824, 10GiB, 500MB).
     #[clap(long, value_name = "BYTES")]
-    quota: Option<String>,
+    pub quota: Option<String>,
 }
 
-/// Configure a cache.
-///
-/// You need the `configure_cache` permission on the cache that
-/// you are configuring.
 #[derive(Debug, Clone, Parser)]
-struct Configure {
+pub struct Configure {
     /// Name of the cache to configure.
-    cache: CacheRef,
-
+    pub cache: CacheRef,
     /// Regenerate the signing keypair.
-    ///
-    /// The server-side signing key will be regenerated and
-    /// all users will need to configure the new signing key
-    /// in `nix.conf`.
     #[clap(long)]
-    regenerate_keypair: bool,
-
+    pub regenerate_keypair: bool,
     /// Make the cache public.
-    ///
-    /// Use `--private` to make it private.
     #[clap(long)]
-    public: bool,
-
+    pub public: bool,
     /// Make the cache private.
-    ///
-    /// Use `--public` to make it public.
     #[clap(long)]
-    private: bool,
-
+    pub private: bool,
     /// The Nix store path this binary cache uses.
-    ///
-    /// You probably don't want to change this. Changing
-    /// this can make your cache unusable.
     #[clap(long, hide = true)]
-    store_dir: Option<String>,
-
+    pub store_dir: Option<String>,
     /// The priority of the binary cache.
-    ///
-    /// A lower number denotes a higher priority.
-    /// <https://cache.nixos.org> has a priority of 40.
     #[clap(long)]
-    priority: Option<i32>,
-
-    /// The signing key name of an upstream cache.
-    ///
-    /// When pushing to the cache, paths signed with this key
-    /// will be skipped by default. Specify this flag multiple
-    /// times to add multiple key names.
+    pub priority: Option<i32>,
+    /// Signing key name of an upstream cache.
     #[clap(value_name = "NAME", long = "upstream-cache-key-name")]
-    upstream_cache_key_names: Option<Vec<String>>,
-
+    pub upstream_cache_key_names: Option<Vec<String>>,
     /// Set the retention period of the cache.
-    ///
-    /// You can use expressions like "2 years", "3 months"
-    /// and "1y".
     #[clap(long, value_name = "PERIOD")]
-    retention_period: Option<Duration>,
-
+    pub retention_period: Option<Duration>,
     /// Reset the retention period of the cache to global default.
     #[clap(long)]
-    reset_retention_period: bool,
-
+    pub reset_retention_period: bool,
     /// Set the storage quota of the cache in bytes (e.g., 1073741824, 10GiB, 500MB).
     #[clap(long, value_name = "BYTES")]
-    quota: Option<String>,
-
+    pub quota: Option<String>,
     /// Clear the storage quota of the cache.
     #[clap(long)]
-    reset_quota: bool,
+    pub reset_quota: bool,
 }
 
-/// Destroy a cache.
-///
-/// Destroying a cache causes it to become unavailable but the
-/// underlying data may not be deleted immediately. Depending
-/// on the server configuration, you may or may not be able to
-/// create the cache of the same name.
-///
-/// You need the `destroy_cache` permission on the cache that
-/// you are destroying.
 #[derive(Debug, Clone, Parser)]
-struct Destroy {
+pub struct Destroy {
     /// Name of the cache to destroy.
-    cache: CacheRef,
-
+    pub cache: CacheRef,
     /// Don't ask for interactive confirmation.
     #[clap(long)]
-    no_confirm: bool,
+    pub no_confirm: bool,
+    /// Permanently delete the cache immediately instead of soft-deleting.
+    #[clap(long)]
+    pub hard: bool,
 }
 
-/// Show the current configuration of a cache.
 #[derive(Debug, Clone, Parser)]
-struct Info {
+pub struct Info {
     /// Name of the cache to query.
-    cache: CacheRef,
+    pub cache: CacheRef,
 }
 
-pub async fn run(opts: Opts) -> Result<()> {
-    let sub = opts.command.as_cache().unwrap();
-    let config_path = opts.config.clone();
-    let server_override = opts.server.clone();
-    let as_json = opts.json;
-    match &sub.command {
-        Command::Create(sub) => {
-            create_cache(
-                sub.to_owned(),
-                config_path.as_deref(),
-                server_override.as_ref(),
-                as_json,
-            )
-            .await
-        }
-        Command::Configure(sub) => {
-            configure_cache(
-                sub.to_owned(),
-                config_path.as_deref(),
-                server_override.as_ref(),
-                as_json,
-            )
-            .await
-        }
-        Command::Destroy(sub) => {
-            destroy_cache(
-                sub.to_owned(),
-                config_path.as_deref(),
-                server_override.as_ref(),
-                as_json,
-            )
-            .await
-        }
-        Command::Info(sub) => {
-            show_cache_config(
-                sub.to_owned(),
-                config_path.as_deref(),
-                server_override.as_ref(),
-                as_json,
-            )
-            .await
-        }
-        Command::List(sub) => {
-            list_caches(
-                sub.to_owned(),
-                config_path.as_deref(),
-                server_override.as_ref(),
-                as_json,
-            )
-            .await
-        }
-        Command::Stats(sub) => {
-            show_cache_stats(
-                sub.to_owned(),
-                config_path.as_deref(),
-                server_override.as_ref(),
-                as_json,
-            )
-            .await
-        }
-        Command::Restore(sub) => {
-            restore_cache(
-                sub.to_owned(),
-                config_path.as_deref(),
-                server_override.as_ref(),
-                as_json,
-            )
-            .await
-        }
-        Command::Upstream(sub) => {
-            run_upstream(
-                sub.to_owned(),
-                config_path.as_deref(),
-                server_override.as_ref(),
-                as_json,
-            )
-            .await
-        }
+pub async fn run_command(global: &GlobalArgs, cmd: CacheCommand) -> Result<()> {
+    match cmd {
+        CacheCommand::Create(sub) => create_cache(global, sub).await,
+        CacheCommand::Edit(sub) => configure_cache(global, sub).await,
+        CacheCommand::Rm(sub) => destroy_cache(global, sub).await,
+        CacheCommand::Show(sub) => show_cache_config(global, sub).await,
+        CacheCommand::Ls(sub) => list_caches(global, sub).await,
+        CacheCommand::Stats(sub) => show_cache_stats(global, sub).await,
+        CacheCommand::Restore(sub) => restore_cache(global, sub).await,
+        CacheCommand::Upstream(sub) => run_upstream(global, sub).await,
     }
 }
 
@@ -374,17 +256,8 @@ fn parse_byte_size(raw: &str) -> Result<i64> {
         .ok_or_else(|| anyhow!("byte size overflow: {raw:?}"))
 }
 
-async fn create_cache(
-    sub: Create,
-    config_path: Option<&std::path::Path>,
-    server_override: Option<&crate::client::cache::ServerName>,
-    as_json: bool,
-) -> Result<()> {
-    let config = Config::load_from(config_path)?;
-
-    let (server_name, server, cache) =
-        config.resolve_cache_with_overrides(&sub.cache, server_override)?;
-    let api = ApiClient::from_server_config(server)?;
+async fn create_cache(global: &GlobalArgs, sub: Create) -> Result<()> {
+    let (server_name, _, api, cache) = api_client_for_cache(global, &sub.cache).await?;
 
     let quota_bytes = sub.quota.as_deref().map(parse_byte_size).transpose()?;
     let retention_period = sub
@@ -402,20 +275,20 @@ async fn create_cache(
     };
 
     api.create_cache(&cache, request).await?;
-    if as_json {
-        println!(
-            "{}",
-            json!({ "created": true, "cache": cache.as_str(), "server": server_name.as_str() })
+    let out = json!({
+        "created": true,
+        "cache": cache.as_str(),
+        "server": server_name.as_str(),
+    });
+    emit_output(global, &out, |fmt| {
+        print_kv(
+            &[
+                ("Created", cache.as_str().to_owned()),
+                ("Server", server_name.as_str().to_owned()),
+            ],
+            fmt,
         );
-    } else {
-        eprintln!(
-            "✨ Created cache \"{}\" on \"{}\"",
-            cache.as_str(),
-            server_name.as_str()
-        );
-    }
-
-    Ok(())
+    })
 }
 
 fn build_configure_patch(sub: &Configure) -> Result<CacheConfig> {
@@ -468,59 +341,34 @@ fn build_configure_patch(sub: &Configure) -> Result<CacheConfig> {
     Ok(patch)
 }
 
-async fn configure_cache(
-    sub: Configure,
-    config_path: Option<&std::path::Path>,
-    server_override: Option<&crate::client::cache::ServerName>,
-    as_json: bool,
-) -> Result<()> {
-    let config = Config::load_from(config_path)?;
-
-    let (server_name, server, cache) =
-        config.resolve_cache_with_overrides(&sub.cache, server_override)?;
+async fn configure_cache(global: &GlobalArgs, sub: Configure) -> Result<()> {
+    let (server_name, _, api, cache) = api_client_for_cache(global, &sub.cache).await?;
     let patch = build_configure_patch(&sub)?;
-
-    let api = ApiClient::from_server_config(server)?;
     api.configure_cache(&cache, &patch).await?;
 
-    if as_json {
-        println!(
-            "{}",
-            json!({ "configured": true, "cache": cache.as_str(), "server": server_name.as_str() })
+    let out = json!({
+        "configured": true,
+        "cache": cache.as_str(),
+        "server": server_name.as_str(),
+    });
+    emit_output(global, &out, |fmt| {
+        print_kv(
+            &[
+                ("Updated", cache.as_str().to_owned()),
+                ("Server", server_name.as_str().to_owned()),
+            ],
+            fmt,
         );
-    } else {
-        eprintln!(
-            "✅ Configured \"{}\" on \"{}\"",
-            cache.as_str(),
-            server_name.as_str()
-        );
-    }
-
-    Ok(())
+    })
 }
 
-async fn destroy_cache(
-    sub: Destroy,
-    config_path: Option<&std::path::Path>,
-    server_override: Option<&crate::client::cache::ServerName>,
-    as_json: bool,
-) -> Result<()> {
-    let config = Config::load_from(config_path)?;
-
-    let (server_name, server, cache) =
-        config.resolve_cache_with_overrides(&sub.cache, server_override)?;
+async fn destroy_cache(global: &GlobalArgs, sub: Destroy) -> Result<()> {
+    let (server_name, _, api, cache) = api_client_for_cache(global, &sub.cache).await?;
 
     if !sub.no_confirm {
-        eprintln!("When you destory a cache:");
-        eprintln!();
-        eprintln!("1. Everyone will lose access.");
-        eprintln!("2. The underlying data won't be deleted immediately.");
-        eprintln!("3. You may not be able to create a cache of the same name.");
-        eprintln!();
-
         let answer: String = Input::new()
             .with_prompt(format!(
-                "⚠️ Type the cache name to confirm destroying \"{}\" on \"{}\"",
+                "Type the cache name to confirm destroying \"{}\" on \"{}\"",
                 cache.as_str(),
                 server_name.as_str()
             ))
@@ -532,96 +380,73 @@ async fn destroy_cache(
         }
     }
 
-    let api = ApiClient::from_server_config(server)?;
-    api.destroy_cache(&cache).await?;
+    api.destroy_cache(&cache, sub.hard).await?;
 
-    if as_json {
-        println!(
-            "{}",
-            json!({ "destroyed": true, "cache": cache.as_str(), "server": server_name.as_str() })
+    let out = json!({
+        "destroyed": true,
+        "hard": sub.hard,
+        "cache": cache.as_str(),
+        "server": server_name.as_str(),
+    });
+    emit_output(global, &out, |fmt| {
+        print_kv(
+            &[
+                ("Destroyed", cache.as_str().to_owned()),
+                ("Hard", sub.hard.to_string()),
+                ("Server", server_name.as_str().to_owned()),
+            ],
+            fmt,
         );
-    } else {
-        eprintln!("🗑️ The cache was destroyed.");
-    }
-
-    Ok(())
+    })
 }
 
-async fn show_cache_config(
-    sub: Info,
-    config_path: Option<&std::path::Path>,
-    server_override: Option<&crate::client::cache::ServerName>,
-    as_json: bool,
-) -> Result<()> {
-    let config = Config::load_from(config_path)?;
-
-    let (_, server, cache) = config.resolve_cache_with_overrides(&sub.cache, server_override)?;
-    let api = ApiClient::from_server_config(server)?;
+async fn show_cache_config(global: &GlobalArgs, sub: Info) -> Result<()> {
+    let (_, _, api, cache) = api_client_for_cache(global, &sub.cache).await?;
     let cache_config = api.get_cache_config(&cache).await?;
 
-    if as_json {
-        println!("{}", serde_json::to_string_pretty(&cache_config)?);
-        return Ok(());
-    }
-
-    if let Some(is_public) = cache_config.is_public {
-        eprintln!("               Public: {}", is_public);
-    }
-
-    if let Some(public_key) = cache_config.public_key {
-        eprintln!("           Public Key: {}", public_key);
-    }
-
-    if let Some(substituter_endpoint) = cache_config.substituter_endpoint {
-        eprintln!("Binary Cache Endpoint: {}", substituter_endpoint);
-    }
-
-    if let Some(api_endpoint) = cache_config.api_endpoint {
-        eprintln!("         API Endpoint: {}", api_endpoint);
-    }
-
-    if let Some(store_dir) = cache_config.store_dir {
-        eprintln!("      Store Directory: {}", store_dir);
-    }
-
-    if let Some(priority) = cache_config.priority {
-        eprintln!("             Priority: {}", priority);
-    }
-
-    if let Some(upstream_cache_key_names) = cache_config.upstream_cache_key_names {
-        eprintln!("  Upstream Cache Keys: {:?}", upstream_cache_key_names);
-    }
-
-    if let Some(retention_period) = cache_config.retention_period {
-        match retention_period {
-            RetentionPeriodConfig::Period(period) => {
-                eprintln!("     Retention Period: {:?}", period);
-            }
-            RetentionPeriodConfig::Global => {
-                eprintln!("     Retention Period: Global Default");
-            }
+    emit_output(global, &cache_config, |fmt| {
+        let mut rows = Vec::new();
+        if let Some(is_public) = cache_config.is_public {
+            rows.push(("Public", is_public.to_string()));
         }
-    }
-
-    if let Some(quota_opt) = cache_config.quota_bytes {
-        match quota_opt {
-            Some(bytes) => eprintln!("                Quota: {} bytes", bytes),
-            None => eprintln!("                Quota: Unlimited"),
+        if let Some(ref public_key) = cache_config.public_key {
+            rows.push(("Public Key", public_key.clone()));
         }
-    }
-
-    Ok(())
+        if let Some(ref sub_ep) = cache_config.substituter_endpoint {
+            rows.push(("Substituter", sub_ep.clone()));
+        }
+        if let Some(ref api_ep) = cache_config.api_endpoint {
+            rows.push(("API Endpoint", api_ep.clone()));
+        }
+        if let Some(ref store_dir) = cache_config.store_dir {
+            rows.push(("Store Dir", store_dir.clone()));
+        }
+        if let Some(priority) = cache_config.priority {
+            rows.push(("Priority", priority.to_string()));
+        }
+        if let Some(ref keys) = cache_config.upstream_cache_key_names {
+            rows.push(("Upstream Keys", keys.join(", ")));
+        }
+        if let Some(ref rp) = cache_config.retention_period {
+            let label = match rp {
+                RetentionPeriodConfig::Period(p) => format!("{p}s"),
+                RetentionPeriodConfig::Global => "global".to_owned(),
+            };
+            rows.push(("Retention", label));
+        }
+        if let Some(quota_opt) = cache_config.quota_bytes {
+            let label = match quota_opt {
+                Some(b) => format!("{b} bytes"),
+                None => "unlimited".to_owned(),
+            };
+            rows.push(("Quota", label));
+        }
+        print_kv(&rows, fmt);
+    })
 }
 
-async fn list_caches(
-    sub: ListCaches,
-    config_path: Option<&std::path::Path>,
-    server_override: Option<&crate::client::cache::ServerName>,
-    as_json: bool,
-) -> Result<()> {
-    let config = Config::load_from(config_path)?;
-    let (_, server) = config.resolve_server(server_override)?;
-    let api = ApiClient::from_server_config(server)?;
+async fn list_caches(global: &GlobalArgs, sub: ListCaches) -> Result<()> {
+    let (_, api) = api_client_for_global(global).await?;
     let query: Vec<(&str, &str)> = if sub.include_deleted {
         vec![("include_deleted", "true")]
     } else {
@@ -630,105 +455,173 @@ async fn list_caches(
     let data = api
         .get_json_segments_query(&["api", "v1", "caches"], &query)
         .await?;
-    if as_json {
-        println!("{}", serde_json::to_string_pretty(&data)?);
-    } else if let Some(caches) = data["caches"].as_array() {
-        for c in caches {
-            println!(
-                "{}\tpublic={}\tobjects={}\tartifacts={}\tlogical_bytes={}",
-                c["name"].as_str().unwrap_or("-"),
-                c["is_public"].as_bool().unwrap_or(false),
-                c["object_count"].as_i64().unwrap_or(0),
-                c["artifact_count"].as_i64().unwrap_or(0),
-                c["logical_bytes"].as_i64().unwrap_or(0),
-            );
+    emit_output(global, &data, |fmt| {
+        let mut t = Table::new(&["NAME", "PUBLIC", "OBJECTS", "ARTIFACTS", "BYTES"]);
+        if let Some(caches) = data["caches"].as_array() {
+            for c in caches {
+                t.row([
+                    c["name"].as_str().unwrap_or("-"),
+                    if c["is_public"].as_bool().unwrap_or(false) {
+                        "true"
+                    } else {
+                        "false"
+                    },
+                    &c["object_count"].as_i64().unwrap_or(0).to_string(),
+                    &c["artifact_count"].as_i64().unwrap_or(0).to_string(),
+                    &c["logical_bytes"].as_i64().unwrap_or(0).to_string(),
+                ]);
+            }
         }
-    }
-    Ok(())
+        t.print(fmt);
+    })
 }
 
-async fn show_cache_stats(
-    sub: CacheStats,
-    config_path: Option<&std::path::Path>,
-    server_override: Option<&crate::client::cache::ServerName>,
-    as_json: bool,
-) -> Result<()> {
-    let config = Config::load_from(config_path)?;
-    let (_, server, cache) = config.resolve_cache_with_overrides(&sub.cache, server_override)?;
-    let api = ApiClient::from_server_config(server)?;
+async fn show_cache_stats(global: &GlobalArgs, sub: CacheStats) -> Result<()> {
+    let (_, _, api, cache) = api_client_for_cache(global, &sub.cache).await?;
     let data = api
         .get_json_segments(&["api", "v1", "caches", cache.as_str(), "stats"])
         .await?;
-    if as_json {
-        println!("{}", serde_json::to_string_pretty(&data)?);
-    } else {
-        println!(
-            "cache={}\tlogical_bytes={}\tunique_chunk_bytes={}\tdedup_ratio={:.2}\tdownloads={}",
-            data["cache"].as_str().unwrap_or(cache.as_str()),
-            data["logical_bytes"].as_i64().unwrap_or(0),
-            data["unique_chunk_bytes"].as_i64().unwrap_or(0),
-            data["dedup_ratio"].as_f64().unwrap_or(1.0),
-            data["downloads"]["total"].as_i64().unwrap_or(0),
+    emit_output(global, &data, |fmt| {
+        print_kv(
+            &[
+                (
+                    "Cache",
+                    data["cache"].as_str().unwrap_or(cache.as_str()).to_owned(),
+                ),
+                (
+                    "Logical bytes",
+                    data["logical_bytes"].as_i64().unwrap_or(0).to_string(),
+                ),
+                (
+                    "Unique chunk bytes",
+                    data["unique_chunk_bytes"].as_i64().unwrap_or(0).to_string(),
+                ),
+                (
+                    "Dedup ratio",
+                    format!("{:.2}", data["dedup_ratio"].as_f64().unwrap_or(1.0)),
+                ),
+                (
+                    "Downloads",
+                    data["downloads"]["total"].as_i64().unwrap_or(0).to_string(),
+                ),
+            ],
+            fmt,
         );
-    }
-    Ok(())
+    })
 }
 
-async fn restore_cache(
-    sub: RestoreCache,
-    config_path: Option<&std::path::Path>,
-    server_override: Option<&crate::client::cache::ServerName>,
-    as_json: bool,
-) -> Result<()> {
-    let config = Config::load_from(config_path)?;
-    let (_, server, cache) = config.resolve_cache_with_overrides(&sub.cache, server_override)?;
-    let api = ApiClient::from_server_config(server)?;
+async fn restore_cache(global: &GlobalArgs, sub: RestoreCache) -> Result<()> {
+    let (_, _, api, cache) = api_client_for_cache(global, &sub.cache).await?;
     let data = api
         .post_json_segments(
             &["api", "v1", "caches", cache.as_str(), "restore"],
             &json!({}),
         )
         .await?;
-    if as_json {
-        println!("{}", serde_json::to_string_pretty(&data)?);
-    } else {
-        println!("restored cache {}", cache.as_str());
-    }
-    Ok(())
+    emit_output(global, &data, |fmt| {
+        print_kv(&[("Restored", cache.as_str().to_owned())], fmt);
+    })
 }
 
-async fn run_upstream(
-    sub: UpstreamCmd,
-    config_path: Option<&std::path::Path>,
-    server_override: Option<&crate::client::cache::ServerName>,
-    as_json: bool,
-) -> Result<()> {
-    let config = Config::load_from(config_path)?;
+async fn run_upstream(global: &GlobalArgs, sub: UpstreamCmd) -> Result<()> {
     match sub.action {
-        UpstreamAction::List { cache } => {
-            let (_, server, cache_name) =
-                config.resolve_cache_with_overrides(&cache, server_override)?;
-            let api = ApiClient::from_server_config(server)?;
+        UpstreamAction::Ls { cache } => {
+            let (_, _, api, cache_name) = api_client_for_cache(global, &cache).await?;
             let data = api
                 .get_json_segments(&["api", "v1", "caches", cache_name.as_str(), "upstreams"])
                 .await?;
-            if as_json {
-                println!("{}", serde_json::to_string_pretty(&data)?);
-            } else if let Some(items) = data["items"].as_array() {
-                for u in items {
-                    println!(
-                        "#{}\t{}\tpriority={}\tenabled={}\tpull_through={}\thits={}\tmisses={}\terrors={}",
-                        u["id"].as_i64().unwrap_or(0),
-                        u["url"].as_str().unwrap_or("-"),
-                        u["priority"].as_i64().unwrap_or(0),
-                        u["enabled"].as_bool().unwrap_or(false),
-                        u["pull_through"].as_bool().unwrap_or(false),
-                        u["hits"].as_i64().unwrap_or(0),
-                        u["misses"].as_i64().unwrap_or(0),
-                        u["errors"].as_i64().unwrap_or(0),
-                    );
+            emit_output(global, &data, |fmt| {
+                let mut t = Table::new(&[
+                    "ID",
+                    "URL",
+                    "PRIORITY",
+                    "ENABLED",
+                    "PULL-THROUGH",
+                    "HITS",
+                    "MISSES",
+                    "ERRORS",
+                ]);
+                if let Some(items) = data["items"].as_array() {
+                    for u in items {
+                        let id_s = u["id"].as_i64().unwrap_or(0).to_string();
+                        let prio_s = u["priority"].as_i64().unwrap_or(0).to_string();
+                        let hits_s = u["hits"].as_i64().unwrap_or(0).to_string();
+                        let misses_s = u["misses"].as_i64().unwrap_or(0).to_string();
+                        let errors_s = u["errors"].as_i64().unwrap_or(0).to_string();
+                        t.row([
+                            id_s.as_str(),
+                            u["url"].as_str().unwrap_or("-"),
+                            prio_s.as_str(),
+                            if u["enabled"].as_bool().unwrap_or(false) {
+                                "true"
+                            } else {
+                                "false"
+                            },
+                            if u["pull_through"].as_bool().unwrap_or(false) {
+                                "true"
+                            } else {
+                                "false"
+                            },
+                            hits_s.as_str(),
+                            misses_s.as_str(),
+                            errors_s.as_str(),
+                        ]);
+                    }
                 }
-            }
+                t.print(fmt);
+            })
+        }
+        UpstreamAction::Show { cache, id } => {
+            let (_, _, api, cache_name) = api_client_for_cache(global, &cache).await?;
+            let id_str = id.to_string();
+            let data = api
+                .get_json_segments(&[
+                    "api",
+                    "v1",
+                    "caches",
+                    cache_name.as_str(),
+                    "upstreams",
+                    &id_str,
+                ])
+                .await?;
+            emit_output(global, &data, |fmt| {
+                let pks = data["public_keys"]
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(Value::as_str)
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    })
+                    .unwrap_or_default();
+                print_kv(
+                    &[
+                        ("ID", data["id"].as_i64().unwrap_or(id).to_string()),
+                        ("URL", data["url"].as_str().unwrap_or("-").to_owned()),
+                        (
+                            "Priority",
+                            data["priority"].as_i64().unwrap_or(0).to_string(),
+                        ),
+                        (
+                            "Enabled",
+                            data["enabled"].as_bool().unwrap_or(false).to_string(),
+                        ),
+                        (
+                            "Pull-through",
+                            data["pull_through"].as_bool().unwrap_or(false).to_string(),
+                        ),
+                        (
+                            "Mirror mode",
+                            data["mirror_mode"].as_str().unwrap_or("-").to_owned(),
+                        ),
+                        ("Public keys", if pks.is_empty() { "-".into() } else { pks }),
+                        ("Hits", data["hits"].as_i64().unwrap_or(0).to_string()),
+                        ("Misses", data["misses"].as_i64().unwrap_or(0).to_string()),
+                        ("Errors", data["errors"].as_i64().unwrap_or(0).to_string()),
+                    ],
+                    fmt,
+                );
+            })
         }
         UpstreamAction::Add {
             cache,
@@ -739,9 +632,7 @@ async fn run_upstream(
             no_pull_through,
             mirror_mode,
         } => {
-            let (_, server, cache_name) =
-                config.resolve_cache_with_overrides(&cache, server_override)?;
-            let api = ApiClient::from_server_config(server)?;
+            let (_, _, api, cache_name) = api_client_for_cache(global, &cache).await?;
             let body = json!({
                 "url": url,
                 "public_keys": public_keys,
@@ -756,15 +647,15 @@ async fn run_upstream(
                     &body,
                 )
                 .await?;
-            if as_json {
-                println!("{}", serde_json::to_string_pretty(&data)?);
-            } else {
-                println!(
-                    "added upstream #{} {}",
-                    data["id"].as_i64().unwrap_or(0),
-                    data["url"].as_str().unwrap_or(&url),
+            emit_output(global, &data, |fmt| {
+                print_kv(
+                    &[
+                        ("ID", data["id"].as_i64().unwrap_or(0).to_string()),
+                        ("URL", data["url"].as_str().unwrap_or(&url).to_owned()),
+                    ],
+                    fmt,
                 );
-            }
+            })
         }
         UpstreamAction::Edit {
             cache,
@@ -780,9 +671,7 @@ async fn run_upstream(
             if enable && disable {
                 return Err(anyhow!("`--enable` and `--disable` cannot both be set"));
             }
-            let (_, server, cache_name) =
-                config.resolve_cache_with_overrides(&cache, server_override)?;
-            let api = ApiClient::from_server_config(server)?;
+            let (_, _, api, cache_name) = api_client_for_cache(global, &cache).await?;
             let mut body = serde_json::Map::new();
             if let Some(v) = url {
                 body.insert("url".to_owned(), json!(v));
@@ -815,19 +704,15 @@ async fn run_upstream(
                         "upstreams",
                         &id_str,
                     ],
-                    &serde_json::Value::Object(body),
+                    &Value::Object(body),
                 )
                 .await?;
-            if as_json {
-                println!("{}", serde_json::to_string_pretty(&data)?);
-            } else {
-                println!("updated upstream #{id}");
-            }
+            emit_output(global, &data, |fmt| {
+                print_kv(&[("Updated upstream", id_str.clone())], fmt);
+            })
         }
         UpstreamAction::Rm { cache, id } => {
-            let (_, server, cache_name) =
-                config.resolve_cache_with_overrides(&cache, server_override)?;
-            let api = ApiClient::from_server_config(server)?;
+            let (_, _, api, cache_name) = api_client_for_cache(global, &cache).await?;
             let id_str = id.to_string();
             api.delete_segments(&[
                 "api",
@@ -838,11 +723,10 @@ async fn run_upstream(
                 &id_str,
             ])
             .await?;
-            if as_json {
-                println!("{}", json!({ "deleted": true, "id": id }));
-            } else {
-                println!("deleted upstream #{id}");
-            }
+            let out = json!({ "deleted": true, "id": id });
+            emit_output(global, &out, |fmt| {
+                print_kv(&[("Removed upstream", id_str.clone())], fmt);
+            })
         }
         UpstreamAction::Prewarm {
             cache,
@@ -850,9 +734,7 @@ async fn run_upstream(
             closure,
             store_paths,
         } => {
-            let (_, server, cache_name) =
-                config.resolve_cache_with_overrides(&cache, server_override)?;
-            let api = ApiClient::from_server_config(server)?;
+            let (_, _, api, cache_name) = api_client_for_cache(global, &cache).await?;
             let id_str = id.to_string();
             let body = json!({
                 "store_paths": store_paths,
@@ -872,21 +754,57 @@ async fn run_upstream(
                     &body,
                 )
                 .await?;
-            if as_json {
-                println!("{}", serde_json::to_string_pretty(&data)?);
-            } else {
-                println!(
-                    "prewarm job={} status={} fetched={} already_cached={} failed={}",
-                    data["job_id"].as_str().unwrap_or("-"),
-                    data["status"].as_str().unwrap_or("-"),
-                    data["fetched"].as_u64().unwrap_or(0),
-                    data["already_cached"].as_u64().unwrap_or(0),
-                    data["failed"].as_u64().unwrap_or(0),
+            emit_output(global, &data, |fmt| {
+                print_kv(
+                    &[
+                        ("Job ID", data["job_id"].as_str().unwrap_or("-").to_owned()),
+                        ("Status", data["status"].as_str().unwrap_or("-").to_owned()),
+                        ("Fetched", data["fetched"].as_u64().unwrap_or(0).to_string()),
+                        (
+                            "Already cached",
+                            data["already_cached"].as_u64().unwrap_or(0).to_string(),
+                        ),
+                        ("Failed", data["failed"].as_u64().unwrap_or(0).to_string()),
+                    ],
+                    fmt,
                 );
-            }
+            })
+        }
+        UpstreamAction::PrewarmStatus { cache, id, job_id } => {
+            let (_, _, api, cache_name) = api_client_for_cache(global, &cache).await?;
+            let id_str = id.to_string();
+            let data = api
+                .get_json_segments(&[
+                    "api",
+                    "v1",
+                    "caches",
+                    cache_name.as_str(),
+                    "upstreams",
+                    &id_str,
+                    "prewarm",
+                    &job_id,
+                ])
+                .await?;
+            emit_output(global, &data, |fmt| {
+                print_kv(
+                    &[
+                        (
+                            "Job ID",
+                            data["job_id"].as_str().unwrap_or(&job_id).to_owned(),
+                        ),
+                        ("Status", data["status"].as_str().unwrap_or("-").to_owned()),
+                        ("Fetched", data["fetched"].as_u64().unwrap_or(0).to_string()),
+                        (
+                            "Already cached",
+                            data["already_cached"].as_u64().unwrap_or(0).to_string(),
+                        ),
+                        ("Failed", data["failed"].as_u64().unwrap_or(0).to_string()),
+                    ],
+                    fmt,
+                );
+            })
         }
     }
-    Ok(())
 }
 
 #[cfg(test)]

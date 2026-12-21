@@ -4,25 +4,44 @@ use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
+use oath::cli::{GlobalArgs, Table, emit_output, print_kv};
 use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::client::api::ApiClient;
 use crate::client::cache::CacheRef;
-use crate::client::cli::Opts;
-use crate::client::config::Config;
+use crate::client::config::api_client_for_cache;
 use crate::server::blobs::verify_artifact_signature;
 
 /// Manage generic files and CI artifacts in a Bank cache.
 #[derive(Debug, Parser)]
 pub struct ArtifactCmd {
     #[clap(subcommand)]
-    command: ArtifactAction,
+    pub command: ArtifactAction,
 }
 
 #[derive(Debug, Subcommand)]
-enum ArtifactAction {
+pub enum ArtifactAction {
+    /// List artifacts in a cache.
+    #[clap(alias = "list")]
+    Ls {
+        cache: CacheRef,
+        prefix: Option<String>,
+        #[clap(long)]
+        repo: Option<String>,
+        #[clap(long = "ref")]
+        git_ref: Option<String>,
+        #[clap(long)]
+        kind: Option<String>,
+        #[clap(long)]
+        platform: Option<String>,
+    },
+    /// Show metadata and signature for an artifact.
+    #[clap(alias = "info", alias = "get")]
+    Show {
+        cache: CacheRef,
+        remote_path: String,
+    },
     /// Upload a local file as a named artifact (with automatic 0-byte CAS dedup).
     Push {
         cache: CacheRef,
@@ -59,25 +78,8 @@ enum ArtifactAction {
         #[clap(long)]
         public_key: Option<String>,
     },
-    /// List artifacts in a cache.
-    Ls {
-        cache: CacheRef,
-        prefix: Option<String>,
-        #[clap(long)]
-        repo: Option<String>,
-        #[clap(long = "ref")]
-        git_ref: Option<String>,
-        #[clap(long)]
-        kind: Option<String>,
-        #[clap(long)]
-        platform: Option<String>,
-    },
-    /// Show metadata and signature for an artifact.
-    Info {
-        cache: CacheRef,
-        remote_path: String,
-    },
     /// Edit mutable metadata on an artifact without re-uploading bytes.
+    #[clap(alias = "set", alias = "update")]
     Edit {
         cache: CacheRef,
         remote_path: String,
@@ -111,6 +113,7 @@ enum ArtifactAction {
         remote_path: String,
     },
     /// Delete a named artifact (requires delete permission).
+    #[clap(alias = "delete", alias = "remove")]
     Rm {
         cache: CacheRef,
         remote_path: String,
@@ -154,13 +157,8 @@ pub fn write_atomic(dest: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-pub async fn run(opts: Opts) -> Result<()> {
-    let sub = opts.command.as_artifact().unwrap();
-    let config = Config::load_from(opts.config.as_deref())?;
-    let server_override = opts.server.as_ref();
-    let as_json = opts.json;
-
-    match &sub.command {
+pub async fn run_action(global: &GlobalArgs, action: ArtifactAction) -> Result<()> {
+    match action {
         ArtifactAction::Push {
             cache,
             remote_path,
@@ -175,18 +173,14 @@ pub async fn run(opts: Opts) -> Result<()> {
             compression,
             meta,
         } => {
-            let (_, server, cache_name) =
-                config.resolve_cache_with_overrides(cache, server_override)?;
-            let api = ApiClient::from_server_config(server)?;
-            let bytes = fs::read(local_file)
+            let (_, _, api, cache_name) = api_client_for_cache(global, &cache).await?;
+            let bytes = fs::read(&local_file)
                 .with_context(|| format!("reading {}", local_file.display()))?;
             let (sha256, blake3) = hash_bytes(&bytes);
-            let ct = content_type
-                .clone()
-                .unwrap_or_else(|| "application/octet-stream".to_owned());
+            let ct = content_type.unwrap_or_else(|| "application/octet-stream".to_owned());
 
             let mut meta_map = BTreeMap::new();
-            for pair in meta {
+            for pair in &meta {
                 let (k, v) = pair
                     .split_once('=')
                     .with_context(|| format!("--meta expects KEY=VAL, got {pair:?}"))?;
@@ -227,31 +221,31 @@ pub async fn run(opts: Opts) -> Result<()> {
                     HeaderName::from_static("x-bank-blake3"),
                     HeaderValue::from_str(&blake3)?,
                 );
-                if *immutable {
+                if immutable {
                     headers.insert(
                         HeaderName::from_static("x-bank-immutable"),
                         HeaderValue::from_static("true"),
                     );
                 }
-                if let Some(t) = ttl {
+                if let Some(ref t) = ttl {
                     headers.insert(
                         HeaderName::from_static("x-bank-ttl"),
                         HeaderValue::from_str(t)?,
                     );
                 }
-                if let Some(r) = repo {
+                if let Some(ref r) = repo {
                     headers.insert(
                         HeaderName::from_static("x-bank-repo"),
                         HeaderValue::from_str(r)?,
                     );
                 }
-                if let Some(g) = git_ref {
+                if let Some(ref g) = git_ref {
                     headers.insert(
                         HeaderName::from_static("x-bank-ref"),
                         HeaderValue::from_str(g)?,
                     );
                 }
-                if let Some(p) = platform {
+                if let Some(ref p) = platform {
                     headers.insert(
                         HeaderName::from_static("x-bank-platform"),
                         HeaderValue::from_str(p)?,
@@ -265,31 +259,35 @@ pub async fn run(opts: Opts) -> Result<()> {
                 }
                 api.put_file(
                     &cache_name,
-                    remote_path,
+                    &remote_path,
                     bytes,
                     headers,
                     compression.as_deref(),
-                    *replace,
+                    replace,
                 )
                 .await?
             };
 
-            if as_json {
-                println!("{}", serde_json::to_string_pretty(&resp)?);
-            } else {
-                let dedup = if resp["deduplicated"] == true {
-                    " (deduplicated)"
-                } else {
-                    ""
-                };
-                println!(
-                    "pushed {} ({} bytes, sha256={}){}",
-                    resp["path"].as_str().unwrap_or(remote_path),
-                    resp["size"].as_i64().unwrap_or(0),
-                    resp["sha256"].as_str().unwrap_or(&sha256),
-                    dedup,
+            emit_output(global, &resp, |fmt| {
+                print_kv(
+                    &[
+                        (
+                            "Path",
+                            resp["path"].as_str().unwrap_or(&remote_path).to_owned(),
+                        ),
+                        ("Size", resp["size"].as_i64().unwrap_or(0).to_string()),
+                        (
+                            "SHA-256",
+                            resp["sha256"].as_str().unwrap_or(&sha256).to_owned(),
+                        ),
+                        (
+                            "Deduplicated",
+                            resp["deduplicated"].as_bool().unwrap_or(false).to_string(),
+                        ),
+                    ],
+                    fmt,
                 );
-            }
+            })
         }
         ArtifactAction::Pull {
             cache,
@@ -298,9 +296,7 @@ pub async fn run(opts: Opts) -> Result<()> {
             verify,
             public_key,
         } => {
-            let (_, server, cache_name) =
-                config.resolve_cache_with_overrides(cache, server_override)?;
-            let api = ApiClient::from_server_config(server)?;
+            let (_, _, api, cache_name) = api_client_for_cache(global, &cache).await?;
             let clean_path = remote_path.trim_start_matches('/');
             let path_parts: Vec<&str> = clean_path.split('/').filter(|s| !s.is_empty()).collect();
             if path_parts.is_empty() {
@@ -310,7 +306,7 @@ pub async fn run(opts: Opts) -> Result<()> {
                 validate_safe_filename(seg, "remote path segment")?;
             }
             let canonical_path = path_parts.join("/");
-            let should_verify = *verify || public_key.is_some();
+            let should_verify = verify || public_key.is_some();
 
             let mut file_segs = vec![cache_name.as_str(), "files"];
             file_segs.extend(path_parts.iter().copied());
@@ -382,7 +378,7 @@ pub async fn run(opts: Opts) -> Result<()> {
                     .or(hdr_sig)
                     .context("server did not return an artifact signature")?;
                 let pk = match public_key {
-                    Some(pinned) => pinned.clone(),
+                    Some(pinned) => pinned,
                     None => api
                         .get_cache_config(&cache_name)
                         .await?
@@ -401,7 +397,7 @@ pub async fn run(opts: Opts) -> Result<()> {
             }
 
             let dest = match output {
-                Some(p) => p.clone(),
+                Some(p) => p,
                 None => {
                     let basename = path_parts.last().copied().unwrap_or("artifact");
                     validate_safe_filename(basename, "output filename")?;
@@ -409,13 +405,27 @@ pub async fn run(opts: Opts) -> Result<()> {
                 }
             };
             write_atomic(&dest, &bytes)?;
-            println!(
-                "pulled {} -> {} ({} bytes{})",
-                canonical_path,
-                dest.display(),
-                bytes.len(),
-                if should_verify { ", verified" } else { "" }
-            );
+
+            let out = json!({
+                "path": canonical_path,
+                "output": dest.display().to_string(),
+                "size": bytes.len(),
+                "sha256": got_sha,
+                "blake3": got_b3,
+                "verified": should_verify,
+            });
+            emit_output(global, &out, |fmt| {
+                print_kv(
+                    &[
+                        ("Path", canonical_path),
+                        ("Output", dest.display().to_string()),
+                        ("Size", bytes.len().to_string()),
+                        ("SHA-256", got_sha),
+                        ("Verified", should_verify.to_string()),
+                    ],
+                    fmt,
+                );
+            })
         }
         ArtifactAction::Ls {
             cache,
@@ -425,49 +435,47 @@ pub async fn run(opts: Opts) -> Result<()> {
             kind,
             platform,
         } => {
-            let (_, server, cache_name) =
-                config.resolve_cache_with_overrides(cache, server_override)?;
-            let api = ApiClient::from_server_config(server)?;
+            let (_, _, api, cache_name) = api_client_for_cache(global, &cache).await?;
             let mut query: Vec<(&str, &str)> = Vec::new();
-            if let Some(p) = prefix {
+            if let Some(ref p) = prefix {
                 query.push(("prefix", p.as_str()));
             }
-            if let Some(r) = repo {
+            if let Some(ref r) = repo {
                 query.push(("repo", r.as_str()));
             }
-            if let Some(g) = git_ref {
+            if let Some(ref g) = git_ref {
                 query.push(("ref", g.as_str()));
             }
-            if let Some(k) = kind {
+            if let Some(ref k) = kind {
                 query.push(("kind", k.as_str()));
             }
-            if let Some(pl) = platform {
+            if let Some(ref pl) = platform {
                 query.push(("platform", pl.as_str()));
             }
             let list = api
                 .get_json_segments_query(&[cache_name.as_str(), "artifacts"], &query)
                 .await?;
-            if as_json {
-                println!("{}", serde_json::to_string_pretty(&list)?);
-            } else if let Some(arr) = list.as_array() {
-                for item in arr {
-                    println!(
-                        "{}\t{}\t{}\t{}",
-                        item["kind"].as_str().unwrap_or("-"),
-                        item["size"].as_i64().unwrap_or(0),
-                        item["sha256"]
+            emit_output(global, &list, |fmt| {
+                let mut t = Table::new(&["KIND", "SIZE", "SHA-256", "PATH"]);
+                if let Some(arr) = list.as_array() {
+                    for item in arr {
+                        let short_sha = item["sha256"]
                             .as_str()
                             .map(|s| &s[..12.min(s.len())])
-                            .unwrap_or("-"),
-                        item["path"].as_str().unwrap_or("-"),
-                    );
+                            .unwrap_or("-");
+                        t.row([
+                            item["kind"].as_str().unwrap_or("-"),
+                            &item["size"].as_i64().unwrap_or(0).to_string(),
+                            short_sha,
+                            item["path"].as_str().unwrap_or("-"),
+                        ]);
+                    }
                 }
-            }
+                t.print(fmt);
+            })
         }
-        ArtifactAction::Info { cache, remote_path } => {
-            let (_, server, cache_name) =
-                config.resolve_cache_with_overrides(cache, server_override)?;
-            let api = ApiClient::from_server_config(server)?;
+        ArtifactAction::Show { cache, remote_path } => {
+            let (_, _, api, cache_name) = api_client_for_cache(global, &cache).await?;
             let mut segs = vec![cache_name.as_str(), "artifacts", "meta"];
             segs.extend(
                 remote_path
@@ -476,18 +484,26 @@ pub async fn run(opts: Opts) -> Result<()> {
                     .filter(|s| !s.is_empty()),
             );
             let meta = api.get_json_segments(&segs).await?;
-            if as_json {
-                println!("{}", serde_json::to_string_pretty(&meta)?);
-            } else {
-                println!(
-                    "path={}\tkind={}\tsize={}\tsha256={}\tblake3={}",
-                    meta["path"].as_str().unwrap_or("-"),
-                    meta["kind"].as_str().unwrap_or("-"),
-                    meta["size"].as_i64().unwrap_or(0),
-                    meta["sha256"].as_str().unwrap_or("-"),
-                    meta["blake3"].as_str().unwrap_or("-"),
+            emit_output(global, &meta, |fmt| {
+                print_kv(
+                    &[
+                        ("Path", meta["path"].as_str().unwrap_or("-").to_owned()),
+                        ("Kind", meta["kind"].as_str().unwrap_or("-").to_owned()),
+                        ("Size", meta["size"].as_i64().unwrap_or(0).to_string()),
+                        ("SHA-256", meta["sha256"].as_str().unwrap_or("-").to_owned()),
+                        ("BLAKE3", meta["blake3"].as_str().unwrap_or("-").to_owned()),
+                        (
+                            "Immutable",
+                            meta["immutable"].as_bool().unwrap_or(false).to_string(),
+                        ),
+                        (
+                            "Yanked",
+                            meta["yanked"].as_bool().unwrap_or(false).to_string(),
+                        ),
+                    ],
+                    fmt,
                 );
-            }
+            })
         }
         ArtifactAction::Edit {
             cache,
@@ -501,9 +517,7 @@ pub async fn run(opts: Opts) -> Result<()> {
             immutable,
             metadata,
         } => {
-            let (_, server, cache_name) =
-                config.resolve_cache_with_overrides(cache, server_override)?;
-            let api = ApiClient::from_server_config(server)?;
+            let (_, _, api, cache_name) = api_client_for_cache(global, &cache).await?;
             let mut body = serde_json::Map::new();
             if let Some(p) = platform {
                 body.insert("platform".to_owned(), json!(p));
@@ -527,7 +541,7 @@ pub async fn run(opts: Opts) -> Result<()> {
                 body.insert("immutable".to_owned(), json!(imm));
             }
             if let Some(m) = metadata {
-                let parsed: Value = serde_json::from_str(m)
+                let parsed: Value = serde_json::from_str(&m)
                     .with_context(|| format!("invalid JSON for --metadata: {m:?}"))?;
                 body.insert("metadata".to_owned(), parsed);
             }
@@ -539,26 +553,33 @@ pub async fn run(opts: Opts) -> Result<()> {
                     .filter(|s| !s.is_empty()),
             );
             let updated = api.patch_json_segments(&segs, &Value::Object(body)).await?;
-            if as_json {
-                println!("{}", serde_json::to_string_pretty(&updated)?);
-            } else {
-                println!(
-                    "updated {} (kind={}, yanked={}, immutable={})",
-                    updated["path"].as_str().unwrap_or(remote_path),
-                    updated["kind"].as_str().unwrap_or("-"),
-                    updated["yanked"].as_bool().unwrap_or(false),
-                    updated["immutable"].as_bool().unwrap_or(false),
+            emit_output(global, &updated, |fmt| {
+                print_kv(
+                    &[
+                        (
+                            "Path",
+                            updated["path"].as_str().unwrap_or(&remote_path).to_owned(),
+                        ),
+                        ("Kind", updated["kind"].as_str().unwrap_or("-").to_owned()),
+                        (
+                            "Yanked",
+                            updated["yanked"].as_bool().unwrap_or(false).to_string(),
+                        ),
+                        (
+                            "Immutable",
+                            updated["immutable"].as_bool().unwrap_or(false).to_string(),
+                        ),
+                    ],
+                    fmt,
                 );
-            }
+            })
         }
         ArtifactAction::Yank {
             cache,
             remote_path,
             reason,
         } => {
-            let (_, server, cache_name) =
-                config.resolve_cache_with_overrides(cache, server_override)?;
-            let api = ApiClient::from_server_config(server)?;
+            let (_, _, api, cache_name) = api_client_for_cache(global, &cache).await?;
             let mut body = json!({ "yanked": true });
             if let Some(r) = reason {
                 body["yank_reason"] = json!(r);
@@ -571,16 +592,18 @@ pub async fn run(opts: Opts) -> Result<()> {
                     .filter(|s| !s.is_empty()),
             );
             let updated = api.patch_json_segments(&segs, &body).await?;
-            if as_json {
-                println!("{}", serde_json::to_string_pretty(&updated)?);
-            } else {
-                println!("yanked {}", updated["path"].as_str().unwrap_or(remote_path));
-            }
+            emit_output(global, &updated, |fmt| {
+                print_kv(
+                    &[(
+                        "Yanked",
+                        updated["path"].as_str().unwrap_or(&remote_path).to_owned(),
+                    )],
+                    fmt,
+                );
+            })
         }
         ArtifactAction::Unyank { cache, remote_path } => {
-            let (_, server, cache_name) =
-                config.resolve_cache_with_overrides(cache, server_override)?;
-            let api = ApiClient::from_server_config(server)?;
+            let (_, _, api, cache_name) = api_client_for_cache(global, &cache).await?;
             let mut segs = vec!["api", "v1", "caches", cache_name.as_str(), "artifacts"];
             segs.extend(
                 remote_path
@@ -591,31 +614,28 @@ pub async fn run(opts: Opts) -> Result<()> {
             let updated = api
                 .patch_json_segments(&segs, &json!({ "yanked": false }))
                 .await?;
-            if as_json {
-                println!("{}", serde_json::to_string_pretty(&updated)?);
-            } else {
-                println!(
-                    "unyanked {}",
-                    updated["path"].as_str().unwrap_or(remote_path)
+            emit_output(global, &updated, |fmt| {
+                print_kv(
+                    &[(
+                        "Unyanked",
+                        updated["path"].as_str().unwrap_or(&remote_path).to_owned(),
+                    )],
+                    fmt,
                 );
-            }
+            })
         }
         ArtifactAction::Rm { cache, remote_path } => {
-            let (_, server, cache_name) =
-                config.resolve_cache_with_overrides(cache, server_override)?;
-            let api = ApiClient::from_server_config(server)?;
+            let (_, _, api, cache_name) = api_client_for_cache(global, &cache).await?;
             let clean = remote_path.trim_start_matches('/');
             let mut segs = vec![cache_name.as_str(), "files"];
             segs.extend(clean.split('/').filter(|s| !s.is_empty()));
             api.delete_segments(&segs).await?;
-            if as_json {
-                println!("{}", json!({ "deleted": true, "path": clean }));
-            } else {
-                println!("deleted {clean}");
-            }
+            let out = json!({ "deleted": true, "path": clean });
+            emit_output(global, &out, |fmt| {
+                print_kv(&[("Deleted", clean.to_owned())], fmt);
+            })
         }
     }
-    Ok(())
 }
 
 #[cfg(test)]

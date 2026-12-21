@@ -140,8 +140,10 @@ audience = "bank"
             nbf: Some(now_s - 5),
             exp: now_s + 3600,
             jti: Some(uuid::Uuid::new_v4().to_string()),
+            groups: Vec::new(),
             servworks: Some(pq::ServworksNamespace {
                 admin,
+                groups: Vec::new(),
                 bank: Some(pq::ServworksBankClaims {
                     caches: serv_caches,
                 }),
@@ -1441,24 +1443,28 @@ async fn phase4_upstream_pull_through_signature_verification_and_prewarm() -> Re
 async fn phase5_cli_parity_smoke_and_live_json_commands() -> Result<()> {
     let bin = env!("CARGO_BIN_EXE_bank");
 
-    // 1. CLI help checks across all new and existing subcommand trees (verifies zero clap flag collisions).
+    // 1. CLI help checks across all 9 top-level subcommand trees (verifies zero clap flag collisions).
     for args in [
         vec!["--help"],
-        vec!["api", "--help"],
+        vec!["serve", "--help"],
+        vec!["admin", "--help"],
+        vec!["admin", "cache", "--help"],
+        vec!["auth", "--help"],
+        vec!["auth", "ssh-key", "add", "--help"],
+        vec!["auth", "token", "--help"],
         vec!["cache", "--help"],
         vec!["cache", "upstream", "--help"],
-        vec!["object", "--help"],
+        vec!["nix", "--help"],
+        vec!["nix", "object", "--help"],
+        vec!["nix", "pin", "--help"],
         vec!["artifact", "--help"],
         vec!["release", "--help"],
         vec!["release", "ref", "--help"],
-        vec!["oci", "--help"],
-        vec!["lfs", "--help"],
-        vec!["token", "--help"],
-        vec!["gc", "--help"],
-        vec!["stats", "--help"],
-        vec!["ssh-key", "add", "--help"],
-        vec!["admin", "--help"],
-        vec!["admin", "cache", "--help"],
+        vec!["registry", "--help"],
+        vec!["registry", "oci", "--help"],
+        vec!["registry", "lfs", "--help"],
+        vec!["system", "--help"],
+        vec!["system", "gc", "--help"],
     ] {
         let out = Command::new(bin).args(&args).output().await?;
         assert!(
@@ -1487,12 +1493,12 @@ token = "{}"
     let cfg_str = client_cfg.to_string_lossy().to_string();
 
     let schema_out = Command::new(bin)
-        .args(["-f", &cfg_str, "api", "schema"])
+        .args(["-f", &cfg_str, "system", "schema"])
         .output()
         .await?;
     assert!(
         schema_out.status.success(),
-        "bank api schema failed: {}",
+        "bank system schema failed: {}",
         String::from_utf8_lossy(&schema_out.stderr)
     );
     let schema_json: Value = serde_json::from_slice(&schema_out.stdout)?;
@@ -1500,8 +1506,8 @@ token = "{}"
 
     // Test global `--json` BEFORE and AFTER subcommands.
     for args in [
-        vec!["-f", &cfg_str, "--json", "cache", "list"],
-        vec!["-f", &cfg_str, "cache", "list", "--json"],
+        vec!["-f", &cfg_str, "--json", "cache", "ls"],
+        vec!["-f", &cfg_str, "cache", "ls", "--json"],
     ] {
         let out = Command::new(bin).args(&args).output().await?;
         assert!(
@@ -1516,14 +1522,18 @@ token = "{}"
 
     for args in [
         vec!["-f", &cfg_str, "--json", "cache", "stats", "public"],
-        vec!["-f", &cfg_str, "--json", "stats"],
-        vec!["-f", &cfg_str, "--json", "token", "ls"],
-        vec!["-f", &cfg_str, "--json", "gc", "--dry-run"],
-        vec!["-f", &cfg_str, "--json", "gc", "runs"],
-        vec!["-f", &cfg_str, "--json", "oci", "catalog"],
-        vec!["-f", &cfg_str, "--json", "lfs", "repos", "public"],
+        vec!["-f", &cfg_str, "--json", "system", "stats"],
+        vec!["-f", &cfg_str, "--json", "system", "health"],
+        vec!["-f", &cfg_str, "--json", "auth", "whoami"],
+        vec!["-f", &cfg_str, "--json", "auth", "token", "ls"],
+        vec!["-f", &cfg_str, "--json", "system", "gc", "run", "--dry-run"],
+        vec!["-f", &cfg_str, "--json", "system", "gc", "runs"],
+        vec!["-f", &cfg_str, "--json", "registry", "oci", "catalog"],
+        vec![
+            "-f", &cfg_str, "--json", "registry", "lfs", "repos", "public",
+        ],
         vec!["-f", &cfg_str, "--json", "release", "repos", "public"],
-        vec!["-f", &cfg_str, "--json", "object", "ls", "public"],
+        vec!["-f", &cfg_str, "--json", "nix", "object", "ls", "public"],
     ] {
         let out = Command::new(bin).args(&args).output().await?;
         assert!(

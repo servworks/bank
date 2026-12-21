@@ -23,6 +23,7 @@ mod m20261210_000003_create_generic_artifacts_tables;
 mod m20261210_000004_create_cache_blob_and_manifest_blob;
 mod m20261217_000001_phase1_schema_extensions;
 mod m20261217_000002_cache_upstream;
+mod m20261221_000001_ssh_key_parent_jti_and_expiry;
 
 pub struct Migrator;
 
@@ -51,6 +52,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261210_000004_create_cache_blob_and_manifest_blob::Migration),
             Box::new(m20261217_000001_phase1_schema_extensions::Migration),
             Box::new(m20261217_000002_cache_upstream::Migration),
+            Box::new(m20261221_000001_ssh_key_parent_jti_and_expiry::Migration),
         ]
     }
 }

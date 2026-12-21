@@ -148,8 +148,10 @@ audience = "bank"
             nbf: Some(now_s - 5),
             exp: now_s + 3600,
             jti: Some(uuid::Uuid::new_v4().to_string()),
+            groups: Vec::new(),
             servworks: Some(pq::ServworksNamespace {
                 admin,
+                groups: Vec::new(),
                 bank: Some(pq::ServworksBankClaims {
                     caches: serv_caches,
                 }),
@@ -220,7 +222,7 @@ audience = "bank"
 async fn migration_m20261210_000003_down_and_up() -> Result<()> {
     let db = Database::connect("sqlite::memory:").await?;
     Migrator::up(&db, None).await?;
-    Migrator::down(&db, Some(4)).await?;
+    Migrator::down(&db, Some(5)).await?;
     Migrator::up(&db, None).await?;
     Ok(())
 }
@@ -800,40 +802,56 @@ async fn gc_protects_pins_immutable_releases_and_shared_chunks_and_reaps_orphans
 async fn cli_artifact_release_and_pin_e2e() -> Result<()> {
     let b = spawn_bank().await?;
     let work = TempDir::new()?;
-    let cfg_file = work.path().join("client.toml");
+    let cfg_dir = work.path().join("xdg-config");
+    let state_dir = work.path().join("xdg-state");
+    let rt_dir = work.path().join("xdg-runtime");
+    let cfg_file = cfg_dir.join("bank/config.toml");
     let bank_bin = env!("CARGO_BIN_EXE_bank");
 
-    // Login via stdin token.
-    let status = Command::new(bank_bin)
-        .args([
-            "-f",
-            cfg_file.to_str().unwrap(),
-            "login",
-            "local",
-            &b.base_url,
-            &b.admin_token,
-            "--set-default",
-        ])
-        .status()?;
-    assert!(status.success());
+    let run_cli = |args: &[&str]| -> std::io::Result<std::process::Output> {
+        Command::new(bank_bin)
+            .env("XDG_CONFIG_HOME", &cfg_dir)
+            .env("XDG_STATE_HOME", &state_dir)
+            .env("XDG_RUNTIME_DIR", &rt_dir)
+            .args(args)
+            .output()
+    };
+
+    // Login via hidden compat `bank login` stores token in XDG_STATE_HOME (zero secrets in config.toml).
+    let login_out = run_cli(&[
+        "-f",
+        cfg_file.to_str().unwrap(),
+        "login",
+        "local",
+        &b.base_url,
+        &b.admin_token,
+        "--set-default",
+    ])?;
+    assert!(
+        login_out.status.success(),
+        "login failed: {}",
+        String::from_utf8_lossy(&login_out.stderr)
+    );
+    assert!(
+        !fs::read_to_string(&cfg_file)?.contains(&b.admin_token),
+        "config.toml must never contain plaintext tokens"
+    );
 
     // Create sample file and push via `bank artifact push` twice (second hits 0-byte dedup!).
     let sample = work.path().join("hello.bin");
     fs::write(&sample, b"cli e2e artifact payload")?;
 
-    let out1 = Command::new(bank_bin)
-        .args([
-            "-f",
-            cfg_file.to_str().unwrap(),
-            "artifact",
-            "push",
-            "public",
-            "builds/hello.bin",
-            sample.to_str().unwrap(),
-            "--immutable",
-            "--json",
-        ])
-        .output()?;
+    let out1 = run_cli(&[
+        "-f",
+        cfg_file.to_str().unwrap(),
+        "artifact",
+        "push",
+        "public",
+        "builds/hello.bin",
+        sample.to_str().unwrap(),
+        "--immutable",
+        "--json",
+    ])?;
     assert!(
         out1.status.success(),
         "artifact push failed: {}",
@@ -842,61 +860,58 @@ async fn cli_artifact_release_and_pin_e2e() -> Result<()> {
     let j1: Value = serde_json::from_slice(&out1.stdout)?;
     assert_eq!(j1["deduplicated"], false);
 
-    let out2 = Command::new(bank_bin)
-        .args([
-            "-f",
-            cfg_file.to_str().unwrap(),
-            "artifact",
-            "push",
-            "public",
-            "builds/hello-dup.bin",
-            sample.to_str().unwrap(),
-            "--json",
-        ])
-        .output()?;
+    let out2 = run_cli(&[
+        "-f",
+        cfg_file.to_str().unwrap(),
+        "artifact",
+        "push",
+        "public",
+        "builds/hello-dup.bin",
+        sample.to_str().unwrap(),
+        "--json",
+    ])?;
     assert!(out2.status.success());
     let j2: Value = serde_json::from_slice(&out2.stdout)?;
     assert_eq!(j2["deduplicated"], true);
 
-    // Pull with cryptographic Ed25519 `--verify`.
+    // Pull with cryptographic Ed25519 `--verify` and `--json`.
     let pulled = work.path().join("pulled.bin");
-    let pull_out = Command::new(bank_bin)
-        .args([
-            "-f",
-            cfg_file.to_str().unwrap(),
-            "artifact",
-            "pull",
-            "public",
-            "builds/hello.bin",
-            "-o",
-            pulled.to_str().unwrap(),
-            "--verify",
-        ])
-        .output()?;
+    let pull_out = run_cli(&[
+        "-f",
+        cfg_file.to_str().unwrap(),
+        "artifact",
+        "pull",
+        "public",
+        "builds/hello.bin",
+        "-o",
+        pulled.to_str().unwrap(),
+        "--verify",
+        "--json",
+    ])?;
     assert!(
         pull_out.status.success(),
         "artifact pull --verify failed: {}",
         String::from_utf8_lossy(&pull_out.stderr)
     );
+    let pull_json: Value = serde_json::from_slice(&pull_out.stdout)?;
+    assert_eq!(pull_json["verified"], true);
     assert_eq!(fs::read(&pulled)?, b"cli e2e artifact payload");
 
-    // Release push --latest + release pull latest --verify.
-    let rel_push = Command::new(bank_bin)
-        .args([
-            "-f",
-            cfg_file.to_str().unwrap(),
-            "release",
-            "push",
-            "public",
-            "team/tool",
-            "v1.2.3",
-            sample.to_str().unwrap(),
-            "--platform",
-            "x86_64-linux",
-            "--latest",
-            "--json",
-        ])
-        .output()?;
+    // Release push --latest + release pull latest --verify --json.
+    let rel_push = run_cli(&[
+        "-f",
+        cfg_file.to_str().unwrap(),
+        "release",
+        "push",
+        "public",
+        "team/tool",
+        "v1.2.3",
+        sample.to_str().unwrap(),
+        "--platform",
+        "x86_64-linux",
+        "--latest",
+        "--json",
+    ])?;
     assert!(
         rel_push.status.success(),
         "release push failed: {}",
@@ -904,55 +919,71 @@ async fn cli_artifact_release_and_pin_e2e() -> Result<()> {
     );
 
     let rel_dir = work.path().join("rel-out");
-    let rel_pull = Command::new(bank_bin)
-        .args([
-            "-f",
-            cfg_file.to_str().unwrap(),
-            "release",
-            "pull",
-            "public",
-            "team/tool",
-            "latest",
-            "-o",
-            rel_dir.to_str().unwrap(),
-            "--verify",
-        ])
-        .output()?;
+    let rel_pull = run_cli(&[
+        "-f",
+        cfg_file.to_str().unwrap(),
+        "release",
+        "pull",
+        "public",
+        "team/tool",
+        "latest",
+        "-o",
+        rel_dir.to_str().unwrap(),
+        "--verify",
+        "--json",
+    ])?;
     assert!(
         rel_pull.status.success(),
         "release pull --verify failed: {}",
         String::from_utf8_lossy(&rel_pull.stderr)
     );
+    let rel_pull_json: Value = serde_json::from_slice(&rel_pull.stdout)?;
+    assert_eq!(rel_pull_json["verified"], true);
     assert_eq!(
         fs::read(rel_dir.join("hello.bin"))?,
         b"cli e2e artifact payload"
     );
 
-    // Pin set -> list -> rm.
-    let pin_set = Command::new(bank_bin)
-        .args([
-            "-f",
-            cfg_file.to_str().unwrap(),
-            "pin",
-            "set",
-            "public",
-            "main",
-            "/nix/store/dddddddddddddddddddddddddddddddd-main",
-            "--allow-missing",
-        ])
-        .output()?;
+    // Pin set -> show -> ls -> rm under `bank nix pin`.
+    let pin_set = run_cli(&[
+        "-f",
+        cfg_file.to_str().unwrap(),
+        "nix",
+        "pin",
+        "set",
+        "public",
+        "main",
+        "/nix/store/dddddddddddddddddddddddddddddddd-main",
+        "--allow-missing",
+    ])?;
     assert!(pin_set.status.success());
 
-    let pin_ls = Command::new(bank_bin)
-        .args([
-            "-f",
-            cfg_file.to_str().unwrap(),
-            "pin",
-            "list",
-            "public",
-            "--json",
-        ])
-        .output()?;
+    let pin_show = run_cli(&[
+        "-f",
+        cfg_file.to_str().unwrap(),
+        "nix",
+        "pin",
+        "show",
+        "public",
+        "main",
+        "--json",
+    ])?;
+    assert!(pin_show.status.success());
+    let pin_rec: Value = serde_json::from_slice(&pin_show.stdout)?;
+    assert_eq!(
+        pin_rec["storePath"],
+        "/nix/store/dddddddddddddddddddddddddddddddd-main"
+    );
+
+    let pin_ls = run_cli(&[
+        "-f",
+        cfg_file.to_str().unwrap(),
+        "nix",
+        "pin",
+        "ls",
+        "public",
+        "--json",
+    ])?;
     assert!(pin_ls.status.success());
     let pins: Value = serde_json::from_slice(&pin_ls.stdout)?;
     assert_eq!(
@@ -960,16 +991,15 @@ async fn cli_artifact_release_and_pin_e2e() -> Result<()> {
         "/nix/store/dddddddddddddddddddddddddddddddd-main"
     );
 
-    let pin_rm = Command::new(bank_bin)
-        .args([
-            "-f",
-            cfg_file.to_str().unwrap(),
-            "pin",
-            "rm",
-            "public",
-            "main",
-        ])
-        .output()?;
+    let pin_rm = run_cli(&[
+        "-f",
+        cfg_file.to_str().unwrap(),
+        "nix",
+        "pin",
+        "rm",
+        "public",
+        "main",
+    ])?;
     assert!(pin_rm.status.success());
     Ok(())
 }
@@ -1647,7 +1677,7 @@ async fn release_ref_immutability_and_url_percent_encoding() -> Result<()> {
 async fn migration_m20261210_000004_backfills_oci_manifest_and_cache_blobs() -> Result<()> {
     let db = Database::connect("sqlite::memory:").await?;
     Migrator::up(&db, None).await?;
-    Migrator::down(&db, Some(3)).await?;
+    Migrator::down(&db, Some(4)).await?;
 
     let kp = NixKeypair::generate("mig")?;
     let now = Utc::now().to_rfc3339();

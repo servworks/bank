@@ -17,10 +17,11 @@ use reqwest::{
 };
 use serde::Deserialize;
 
-use crate::client::config::ServerConfig;
+use crate::client::config::{BANK_APP, ServerConfig};
 use crate::client::version::BANK_DISTRIBUTOR;
 use crate::server::api::v1::auth::{
-    SshChallengeResponse, SshKeyListResponse, SshKeyResponse, TokenExchangeResponse, WhoamiResponse,
+    BankWhoamiResponse, SshChallengeResponse, SshKeyListResponse, SshKeyResponse,
+    TokenExchangeResponse,
 };
 use crate::server::core::api::v1::cache_config::{CacheConfig, CreateCacheRequest};
 use crate::server::core::api::v1::get_missing_paths::{
@@ -88,6 +89,17 @@ impl ApiClient {
         Self::from_endpoint(validated.as_str(), token.as_deref())
     }
 
+    pub async fn from_oath_profile_async(
+        profile_name: &str,
+        profile: &oath::client::ServerProfile,
+    ) -> Result<Self> {
+        let validated = validate_server_url(profile.url.as_str(), profile.insecure_http)?;
+        let token = profile
+            .resolved_token_async(BANK_APP, profile_name, "bank")
+            .await?;
+        Self::from_endpoint(validated.as_str(), token.as_deref())
+    }
+
     pub fn from_endpoint(endpoint: &str, token: Option<&str>) -> Result<Self> {
         let client = build_http_client(token)?;
         Ok(Self {
@@ -138,7 +150,7 @@ impl ApiClient {
     }
 
     /// Queries `/api/v1/auth/whoami`.
-    pub async fn whoami(&self) -> Result<WhoamiResponse> {
+    pub async fn whoami(&self) -> Result<BankWhoamiResponse> {
         let endpoint = self.endpoint.join("api/v1/auth/whoami")?;
         let res = self.client.get(endpoint).send().await?;
         if res.status().is_success() {
@@ -166,17 +178,19 @@ impl ApiClient {
 
     /// Registers a user SSH public key.
     pub async fn add_ssh_key(&self, name: &str, public_key: &str) -> Result<SshKeyResponse> {
-        self.add_ssh_key_with_options(name, public_key, None, None)
+        self.add_ssh_key_with_options(name, public_key, None, None, None, None)
             .await
     }
 
-    /// Registers an SSH public key with optional admin flag and scoped cache permissions.
+    /// Registers an SSH public key with optional admin flag, cache permissions, raw claims, and TTL.
     pub async fn add_ssh_key_with_options(
         &self,
         name: &str,
         public_key: &str,
         admin: Option<bool>,
         caches: Option<IndexMap<CacheNamePattern, ServworksBankCachePerm>>,
+        claims: Option<serde_json::Value>,
+        ttl_seconds: Option<u64>,
     ) -> Result<SshKeyResponse> {
         let endpoint = self.endpoint.join("api/v1/auth/ssh-keys")?;
         let mut payload = serde_json::json!({ "name": name, "public_key": public_key });
@@ -186,6 +200,12 @@ impl ApiClient {
         if let Some(c) = caches {
             payload["caches"] = serde_json::to_value(c)?;
         }
+        if let Some(cl) = claims {
+            payload["claims"] = cl;
+        }
+        if let Some(ttl) = ttl_seconds {
+            payload["ttl_seconds"] = serde_json::json!(ttl);
+        }
         let res = self.client.post(endpoint).json(&payload).send().await?;
         if res.status().is_success() {
             Ok(res.json().await?)
@@ -194,9 +214,15 @@ impl ApiClient {
         }
     }
 
-    /// Lists registered SSH public keys.
-    pub async fn list_ssh_keys(&self) -> Result<Vec<SshKeyResponse>> {
-        let endpoint = self.endpoint.join("api/v1/auth/ssh-keys")?;
+    /// Lists registered SSH public keys with optional subject filter.
+    pub async fn list_ssh_keys(&self, subject: Option<&str>) -> Result<Vec<SshKeyResponse>> {
+        let endpoint = match subject {
+            Some(s) => self.url_with_segments_and_query(
+                &["api", "v1", "auth", "ssh-keys"],
+                &[("subject", s)],
+            )?,
+            None => self.endpoint.join("api/v1/auth/ssh-keys")?,
+        };
         let res = self.client.get(endpoint).send().await?;
         if res.status().is_success() {
             let list: SshKeyListResponse = res.json().await?;
@@ -300,9 +326,16 @@ impl ApiClient {
         }
     }
 
-    /// Destroys a cache.
-    pub async fn destroy_cache(&self, cache: &CacheName) -> Result<()> {
-        let endpoint = self.url_with_segments(&["_api", "v1", "cache-config", cache.as_str()])?;
+    /// Destroys a cache (soft-delete by default; pass `hard = true` for immediate deletion).
+    pub async fn destroy_cache(&self, cache: &CacheName, hard: bool) -> Result<()> {
+        let endpoint = if hard {
+            self.url_with_segments_and_query(
+                &["api", "v1", "caches", cache.as_str()],
+                &[("hard", "true")],
+            )?
+        } else {
+            self.url_with_segments(&["api", "v1", "caches", cache.as_str()])?
+        };
 
         let res = self.client.delete(endpoint).send().await?;
 
@@ -735,6 +768,15 @@ impl ApiClient {
 impl StdError for ApiError {}
 
 impl ApiError {
+    pub fn status_code(&self) -> StatusCode {
+        match self {
+            Self::Structured(s) => {
+                StatusCode::from_u16(s.code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR)
+            }
+            Self::Unstructured(status, _) => *status,
+        }
+    }
+
     async fn try_from_response(response: Response) -> Result<Self> {
         let status = response.status();
         let text = response.text().await?;

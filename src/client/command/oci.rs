@@ -1,20 +1,13 @@
 use anyhow::Result;
-use clap::{Parser, Subcommand};
+use clap::Subcommand;
+use oath::cli::{GlobalArgs, Table, emit_output, print_kv};
+use serde_json::json;
 
-use crate::client::api::ApiClient;
 use crate::client::cache::CacheRef;
-use crate::client::cli::Opts;
-use crate::client::config::Config;
-
-/// Browse and manage OCI Distribution v1.1 repositories, manifests, and attestations.
-#[derive(Debug, Parser)]
-pub struct OciCmd {
-    #[clap(subcommand)]
-    command: OciAction,
-}
+use crate::client::config::{api_client_for_cache, api_client_for_global};
 
 #[derive(Debug, Subcommand)]
-enum OciAction {
+pub enum OciAction {
     /// List visible OCI repositories across caches (`/v2/_catalog`).
     Catalog {
         #[clap(long)]
@@ -51,7 +44,8 @@ enum OciAction {
         offset: Option<u64>,
     },
     /// Inspect an OCI manifest or multi-arch image index by tag or digest.
-    Inspect {
+    #[clap(alias = "inspect", alias = "get", alias = "info")]
+    Show {
         cache: CacheRef,
         repo: String,
         reference: String,
@@ -64,7 +58,16 @@ enum OciAction {
         #[clap(long)]
         pubkey: Option<String>,
     },
+    /// List OCI v1.1 referrer manifests attached to a digest.
+    Referrers {
+        cache: CacheRef,
+        repo: String,
+        digest: String,
+        #[clap(long)]
+        artifact_type: Option<String>,
+    },
     /// Delete an OCI tag or manifest by reference.
+    #[clap(alias = "delete", alias = "remove")]
     Rm {
         cache: CacheRef,
         repo: String,
@@ -79,36 +82,32 @@ fn repo_segments(repo: &str) -> Vec<&str> {
         .collect()
 }
 
-pub async fn run(opts: Opts) -> Result<()> {
-    let sub = opts.command.as_oci().unwrap();
-    let config = Config::load_from(opts.config.as_deref())?;
-    let server_override = opts.server.as_ref();
-    let as_json = opts.json;
-
-    match &sub.command {
+pub async fn run_action(global: &GlobalArgs, action: OciAction) -> Result<()> {
+    match action {
         OciAction::Catalog { n, last } => {
-            let (_, server) = config.resolve_server(server_override)?;
-            let api = ApiClient::from_server_config(server)?;
+            let (_, api) = api_client_for_global(global).await?;
             let mut query: Vec<(&str, String)> = Vec::new();
             if let Some(v) = n {
                 query.push(("n", v.to_string()));
             }
             if let Some(v) = last {
-                query.push(("last", v.clone()));
+                query.push(("last", v));
             }
             let pairs: Vec<(&str, &str)> = query.iter().map(|(k, v)| (*k, v.as_str())).collect();
             let data = api
                 .get_json_segments_query(&["v2", "_catalog"], &pairs)
                 .await?;
-            if as_json {
-                println!("{}", serde_json::to_string_pretty(&data)?);
-            } else if let Some(arr) = data["repositories"].as_array() {
-                for r in arr {
-                    if let Some(s) = r.as_str() {
-                        println!("{s}");
+            emit_output(global, &data, |fmt| {
+                let mut t = Table::new(&["REPOSITORY"]);
+                if let Some(arr) = data["repositories"].as_array() {
+                    for r in arr {
+                        if let Some(s) = r.as_str() {
+                            t.row([s]);
+                        }
                     }
                 }
-            }
+                t.print(fmt);
+            })
         }
         OciAction::Repos {
             cache,
@@ -116,12 +115,10 @@ pub async fn run(opts: Opts) -> Result<()> {
             limit,
             offset,
         } => {
-            let (_, server, cache_name) =
-                config.resolve_cache_with_overrides(cache, server_override)?;
-            let api = ApiClient::from_server_config(server)?;
+            let (_, _, api, cache_name) = api_client_for_cache(global, &cache).await?;
             let mut query: Vec<(&str, String)> = Vec::new();
             if let Some(v) = q {
-                query.push(("q", v.clone()));
+                query.push(("q", v));
             }
             if let Some(v) = limit {
                 query.push(("limit", v.to_string()));
@@ -136,19 +133,20 @@ pub async fn run(opts: Opts) -> Result<()> {
                     &pairs,
                 )
                 .await?;
-            if as_json {
-                println!("{}", serde_json::to_string_pretty(&data)?);
-            } else if let Some(items) = data["items"].as_array() {
-                for item in items {
-                    println!(
-                        "{}\ttags={}\tmanifests={}\tbytes={}",
-                        item["repository"].as_str().unwrap_or("-"),
-                        item["tag_count"].as_i64().unwrap_or(0),
-                        item["manifest_count"].as_i64().unwrap_or(0),
-                        item["total_size_bytes"].as_i64().unwrap_or(0),
-                    );
+            emit_output(global, &data, |fmt| {
+                let mut t = Table::new(&["REPOSITORY", "TAGS", "MANIFESTS", "BYTES"]);
+                if let Some(items) = data["items"].as_array() {
+                    for item in items {
+                        t.row([
+                            item["repository"].as_str().unwrap_or("-"),
+                            &item["tag_count"].as_i64().unwrap_or(0).to_string(),
+                            &item["manifest_count"].as_i64().unwrap_or(0).to_string(),
+                            &item["total_size_bytes"].as_i64().unwrap_or(0).to_string(),
+                        ]);
+                    }
                 }
-            }
+                t.print(fmt);
+            })
         }
         OciAction::Tags {
             cache,
@@ -156,30 +154,30 @@ pub async fn run(opts: Opts) -> Result<()> {
             n,
             last,
         } => {
-            let (_, server, cache_name) =
-                config.resolve_cache_with_overrides(cache, server_override)?;
-            let api = ApiClient::from_server_config(server)?;
+            let (_, _, api, cache_name) = api_client_for_cache(global, &cache).await?;
             let mut segs: Vec<&str> = vec!["v2", cache_name.as_str()];
-            segs.extend(repo_segments(repo));
+            segs.extend(repo_segments(&repo));
             segs.extend(["tags", "list"]);
             let mut query: Vec<(&str, String)> = Vec::new();
             if let Some(v) = n {
                 query.push(("n", v.to_string()));
             }
             if let Some(v) = last {
-                query.push(("last", v.clone()));
+                query.push(("last", v));
             }
             let pairs: Vec<(&str, &str)> = query.iter().map(|(k, v)| (*k, v.as_str())).collect();
             let data = api.get_json_segments_query(&segs, &pairs).await?;
-            if as_json {
-                println!("{}", serde_json::to_string_pretty(&data)?);
-            } else if let Some(tags) = data["tags"].as_array() {
-                for t in tags {
-                    if let Some(s) = t.as_str() {
-                        println!("{s}");
+            emit_output(global, &data, |fmt| {
+                let mut t = Table::new(&["TAG"]);
+                if let Some(tags) = data["tags"].as_array() {
+                    for tag in tags {
+                        if let Some(s) = tag.as_str() {
+                            t.row([s]);
+                        }
                     }
                 }
-            }
+                t.print(fmt);
+            })
         }
         OciAction::Manifests {
             cache,
@@ -187,12 +185,10 @@ pub async fn run(opts: Opts) -> Result<()> {
             limit,
             offset,
         } => {
-            let (_, server, cache_name) =
-                config.resolve_cache_with_overrides(cache, server_override)?;
-            let api = ApiClient::from_server_config(server)?;
+            let (_, _, api, cache_name) = api_client_for_cache(global, &cache).await?;
             let mut segs: Vec<&str> =
                 vec!["api", "v1", "caches", cache_name.as_str(), "oci", "repos"];
-            segs.extend(repo_segments(repo));
+            segs.extend(repo_segments(&repo));
             segs.push("manifests");
             let mut query: Vec<(&str, String)> = Vec::new();
             if let Some(v) = limit {
@@ -203,53 +199,70 @@ pub async fn run(opts: Opts) -> Result<()> {
             }
             let pairs: Vec<(&str, &str)> = query.iter().map(|(k, v)| (*k, v.as_str())).collect();
             let data = api.get_json_segments_query(&segs, &pairs).await?;
-            if as_json {
-                println!("{}", serde_json::to_string_pretty(&data)?);
-            } else if let Some(items) = data["items"].as_array() {
-                for item in items {
-                    println!(
-                        "{}\t{}\tsize={}\treferrers={}",
-                        item["digest"].as_str().unwrap_or("-"),
-                        item["media_type"].as_str().unwrap_or("-"),
-                        item["size"].as_i64().unwrap_or(0),
-                        item["referrer_count"].as_i64().unwrap_or(0),
-                    );
+            emit_output(global, &data, |fmt| {
+                let mut t = Table::new(&["DIGEST", "MEDIA TYPE", "SIZE", "REFERRERS"]);
+                if let Some(items) = data["items"].as_array() {
+                    for item in items {
+                        t.row([
+                            item["digest"].as_str().unwrap_or("-"),
+                            item["media_type"].as_str().unwrap_or("-"),
+                            &item["size"].as_i64().unwrap_or(0).to_string(),
+                            &item["referrer_count"].as_i64().unwrap_or(0).to_string(),
+                        ]);
+                    }
                 }
-            }
+                t.print(fmt);
+            })
         }
-        OciAction::Inspect {
+        OciAction::Show {
             cache,
             repo,
             reference,
         } => {
-            let (_, server, cache_name) =
-                config.resolve_cache_with_overrides(cache, server_override)?;
-            let api = ApiClient::from_server_config(server)?;
+            let (_, _, api, cache_name) = api_client_for_cache(global, &cache).await?;
             let mut segs: Vec<&str> =
                 vec!["api", "v1", "caches", cache_name.as_str(), "oci", "repos"];
-            segs.extend(repo_segments(repo));
+            segs.extend(repo_segments(&repo));
             segs.push("manifests");
-            segs.push(reference);
+            segs.push(&reference);
             let data = api.get_json_segments(&segs).await?;
-            if as_json {
-                println!("{}", serde_json::to_string_pretty(&data)?);
-            } else {
-                println!("digest={}", data["digest"].as_str().unwrap_or("-"));
-                println!("media_type={}", data["media_type"].as_str().unwrap_or("-"));
-                println!("size={}", data["size"].as_i64().unwrap_or(0));
-                println!(
-                    "layers={}",
-                    data["layers"].as_array().map(|a| a.len()).unwrap_or(0)
+            emit_output(global, &data, |fmt| {
+                print_kv(
+                    &[
+                        ("Digest", data["digest"].as_str().unwrap_or("-").to_owned()),
+                        (
+                            "Media type",
+                            data["media_type"].as_str().unwrap_or("-").to_owned(),
+                        ),
+                        ("Size", data["size"].as_i64().unwrap_or(0).to_string()),
+                        (
+                            "Layers",
+                            data["layers"]
+                                .as_array()
+                                .map(|a| a.len())
+                                .unwrap_or(0)
+                                .to_string(),
+                        ),
+                        (
+                            "Platforms",
+                            data["platforms"]
+                                .as_array()
+                                .map(|a| a.len())
+                                .unwrap_or(0)
+                                .to_string(),
+                        ),
+                        (
+                            "Referrers",
+                            data["referrers"]
+                                .as_array()
+                                .map(|a| a.len())
+                                .unwrap_or(0)
+                                .to_string(),
+                        ),
+                    ],
+                    fmt,
                 );
-                println!(
-                    "platforms={}",
-                    data["platforms"].as_array().map(|a| a.len()).unwrap_or(0)
-                );
-                println!(
-                    "referrers={}",
-                    data["referrers"].as_array().map(|a| a.len()).unwrap_or(0)
-                );
-            }
+            })
         }
         OciAction::Attestations {
             cache,
@@ -257,56 +270,82 @@ pub async fn run(opts: Opts) -> Result<()> {
             digest,
             pubkey,
         } => {
-            let (_, server, cache_name) =
-                config.resolve_cache_with_overrides(cache, server_override)?;
-            let api = ApiClient::from_server_config(server)?;
+            let (_, _, api, cache_name) = api_client_for_cache(global, &cache).await?;
             let mut segs: Vec<&str> =
                 vec!["api", "v1", "caches", cache_name.as_str(), "oci", "repos"];
-            segs.extend(repo_segments(repo));
+            segs.extend(repo_segments(&repo));
             segs.push("attestations");
-            segs.push(digest);
+            segs.push(&digest);
             let query: Vec<(&str, &str)> = match pubkey.as_deref() {
                 Some(pk) => vec![("pubkey", pk)],
                 None => vec![],
             };
             let data = api.get_json_segments_query(&segs, &query).await?;
-            if as_json {
-                println!("{}", serde_json::to_string_pretty(&data)?);
-            } else if let Some(list) = data["attestations"].as_array() {
-                for att in list {
-                    println!(
-                        "{}\tverified={}\tstatus={}\t{}",
-                        att["referrer_digest"].as_str().unwrap_or("-"),
-                        att["verified"].as_bool().unwrap_or(false),
-                        att["verification_status"].as_str().unwrap_or("-"),
-                        att["verification_detail"].as_str().unwrap_or("-"),
-                    );
+            emit_output(global, &data, |fmt| {
+                let mut t = Table::new(&["REFERRER", "VERIFIED", "STATUS", "DETAIL"]);
+                if let Some(list) = data["attestations"].as_array() {
+                    for att in list {
+                        t.row([
+                            att["referrer_digest"].as_str().unwrap_or("-"),
+                            if att["verified"].as_bool().unwrap_or(false) {
+                                "true"
+                            } else {
+                                "false"
+                            },
+                            att["verification_status"].as_str().unwrap_or("-"),
+                            att["verification_detail"].as_str().unwrap_or("-"),
+                        ]);
+                    }
                 }
-            }
+                t.print(fmt);
+            })
+        }
+        OciAction::Referrers {
+            cache,
+            repo,
+            digest,
+            artifact_type,
+        } => {
+            let (_, _, api, cache_name) = api_client_for_cache(global, &cache).await?;
+            let mut segs: Vec<&str> = vec!["v2", cache_name.as_str()];
+            segs.extend(repo_segments(&repo));
+            segs.push("referrers");
+            segs.push(&digest);
+            let query: Vec<(&str, &str)> = match artifact_type.as_deref() {
+                Some(at) => vec![("artifactType", at)],
+                None => vec![],
+            };
+            let data = api.get_json_segments_query(&segs, &query).await?;
+            emit_output(global, &data, |fmt| {
+                let mut t = Table::new(&["DIGEST", "ARTIFACT TYPE", "MEDIA TYPE", "SIZE"]);
+                if let Some(list) = data["manifests"].as_array() {
+                    for m in list {
+                        t.row([
+                            m["digest"].as_str().unwrap_or("-"),
+                            m["artifactType"].as_str().unwrap_or("-"),
+                            m["mediaType"].as_str().unwrap_or("-"),
+                            &m["size"].as_i64().unwrap_or(0).to_string(),
+                        ]);
+                    }
+                }
+                t.print(fmt);
+            })
         }
         OciAction::Rm {
             cache,
             repo,
             reference,
         } => {
-            let (_, server, cache_name) =
-                config.resolve_cache_with_overrides(cache, server_override)?;
-            let api = ApiClient::from_server_config(server)?;
+            let (_, _, api, cache_name) = api_client_for_cache(global, &cache).await?;
             let mut segs: Vec<&str> = vec!["v2", cache_name.as_str()];
-            segs.extend(repo_segments(repo));
+            segs.extend(repo_segments(&repo));
             segs.push("manifests");
-            segs.push(reference);
+            segs.push(&reference);
             api.delete_segments(&segs).await?;
-            if as_json {
-                println!(
-                    "{}",
-                    serde_json::json!({ "deleted": true, "repo": repo, "reference": reference })
-                );
-            } else {
-                println!("deleted {repo}:{reference}");
-            }
+            let out = json!({ "deleted": true, "repo": repo, "reference": reference });
+            emit_output(global, &out, |fmt| {
+                print_kv(&[("Deleted", format!("{repo}:{reference}"))], fmt);
+            })
         }
     }
-
-    Ok(())
 }

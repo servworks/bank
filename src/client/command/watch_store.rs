@@ -5,12 +5,11 @@ use anyhow::{Result, anyhow};
 use clap::Parser;
 use indicatif::MultiProgress;
 use notify::{EventKind, RecursiveMode, Watcher};
+use oath::cli::GlobalArgs;
 use tokio::sync::mpsc;
 
-use crate::client::api::ApiClient;
 use crate::client::cache::CacheRef;
-use crate::client::cli::Opts;
-use crate::client::config::Config;
+use crate::client::config::api_client_for_cache;
 use crate::client::push::{PushConfig, PushSessionConfig, Pusher};
 use crate::server::core::nix_store::{NixStore, StorePath};
 
@@ -40,22 +39,16 @@ pub struct WatchStore {
     force_preamble: bool,
 }
 
-pub async fn run(opts: Opts) -> Result<()> {
-    let sub = opts.command.as_watch_store().unwrap();
+pub async fn run_args(global: &GlobalArgs, sub: WatchStore) -> Result<()> {
     if sub.jobs == 0 {
         return Err(anyhow!("The number of jobs cannot be 0"));
     }
 
-    let config = Config::load_from(opts.config.as_deref())?;
-
     let store = Arc::new(NixStore::connect()?);
     let store_dir = store.store_dir().to_owned();
 
-    let (server_name, server, cache) =
-        config.resolve_cache_with_overrides(&sub.cache, opts.server.as_ref())?;
-    let mut api = ApiClient::from_server_config(server)?;
+    let (server_name, _, mut api, cache) = api_client_for_cache(global, &sub.cache).await?;
 
-    // Confirm remote cache validity, query cache config
     let cache_config = api.get_cache_config(&cache).await?;
 
     if let Some(api_endpoint) = &cache_config.api_endpoint {

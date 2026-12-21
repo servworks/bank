@@ -7,10 +7,15 @@ use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow};
-use oath::client::{ClientApp, ClientConfig, ServerProfile, is_loopback_host, validate_server_url};
+use oath::cli::GlobalArgs;
+use oath::client::{
+    ClientApp, ClientConfig, ServerProfile, ServiceDirectory, is_loopback_host, validate_server_url,
+};
+use oath::credentials::CredentialHelperConfig;
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
 
+use crate::client::api::ApiClient;
 use crate::client::cache::{CacheName, CacheRef, ServerName};
 
 pub const BANK_APP: ClientApp = ClientApp::new("bank", "BANK");
@@ -18,6 +23,7 @@ pub const BANK_APP: ClientApp = ClientApp::new("bank", "BANK");
 pub const ENV_CONFIG: &str = "BANK_CONFIG";
 pub const ENV_URL: &str = "BANK_URL";
 pub const ENV_TOKEN: &str = "BANK_TOKEN";
+pub const ENV_SERVER: &str = "BANK_SERVER";
 
 /// Configuration loader backed by `oath::client::ClientConfig` atomic `0600` persistence.
 #[derive(Debug)]
@@ -26,11 +32,14 @@ pub struct Config {
     path: Option<PathBuf>,
 }
 
-/// Client configuration TOML schema.
+/// Client configuration TOML schema (supports both `oath` snake_case and legacy kebab-case keys).
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 pub struct ConfigData {
     #[serde(rename = "default_server", alias = "default-server")]
     pub default_server: Option<ServerName>,
+
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_helper: Option<CredentialHelperConfig>,
 
     #[serde(default = "HashMap::new")]
     #[serde(skip_serializing_if = "HashMap::is_empty")]
@@ -50,26 +59,28 @@ pub struct ServerConfig {
     pub token: Option<ServerTokenConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub issuer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_helper: Option<CredentialHelperConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_key: Option<String>,
     #[serde(default, alias = "insecure-http", skip_serializing_if = "is_false")]
     pub insecure_http: bool,
 }
 
 impl ServerConfig {
     pub fn from_oath_profile(profile: &ServerProfile) -> Self {
-        let token = if let Some(ref tok) = profile.token {
-            Some(ServerTokenConfig::Raw { token: tok.clone() })
-        } else {
-            profile
-                .token_file
-                .as_ref()
-                .map(|p| ServerTokenConfig::File {
-                    token_file: p.to_string_lossy().into_owned(),
-                })
-        };
+        let token = profile
+            .token_file
+            .as_ref()
+            .map(|p| ServerTokenConfig::File {
+                token_file: p.to_string_lossy().into_owned(),
+            });
         Self {
             endpoint: profile.url.to_string(),
             token,
             issuer: profile.issuer.clone(),
+            credential_helper: profile.credential_helper.clone(),
+            credential_key: profile.credential_key.clone(),
             insecure_http: profile.insecure_http,
         }
     }
@@ -87,8 +98,17 @@ impl ServerConfig {
             token,
             token_file,
             issuer: self.issuer.clone(),
+            credential_helper: self.credential_helper.clone(),
+            credential_key: self.credential_key.clone(),
             insecure_http: self.insecure_http,
         })
+    }
+
+    pub fn has_inline_token(&self) -> bool {
+        matches!(
+            &self.token,
+            Some(ServerTokenConfig::Raw { token }) if !token.trim().is_empty()
+        )
     }
 
     pub fn token(&self) -> Result<Option<String>> {
@@ -99,7 +119,7 @@ impl ServerConfig {
     }
 }
 
-/// Configured server token (inline or external file).
+/// Configured server token (legacy inline or external file).
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(untagged)]
 pub enum ServerTokenConfig {
@@ -146,31 +166,180 @@ impl Config {
         Ok(Self { data, path })
     }
 
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
     pub fn as_mut(&mut self) -> ConfigWriteGuard<'_> {
         ConfigWriteGuard(self)
     }
 
-    /// Atomically persists the configuration with `0600` permissions via `oath::client::ClientConfig`,
-    /// preserving symlinks and `insecure_http`.
+    pub fn to_oath_client_config(&self) -> Result<ClientConfig> {
+        let mut oath_cfg = ClientConfig {
+            default_server: self
+                .data
+                .default_server
+                .as_ref()
+                .map(|n| n.as_str().to_owned()),
+            credential_helper: self.data.credential_helper.clone(),
+            servers: Default::default(),
+        };
+        for (name, server) in &self.data.servers {
+            let profile = server.to_oath_profile()?;
+            oath_cfg.servers.insert(name.as_str().to_owned(), profile);
+        }
+        Ok(oath_cfg)
+    }
+
+    /// Atomically persists non-secret server profiles with `0600` permissions via
+    /// `oath::client::ClientConfig` (never writing inline tokens under `$XDG_CONFIG_HOME`).
     pub fn save(&self) -> Result<()> {
         if let Some(path) = &self.path {
-            let mut oath_cfg = ClientConfig {
-                default_server: self
-                    .data
-                    .default_server
-                    .as_ref()
-                    .map(|n| n.as_str().to_owned()),
-                servers: Default::default(),
-            };
-            for (name, server) in &self.data.servers {
-                let profile = server.to_oath_profile()?;
-                oath_cfg.servers.insert(name.as_str().to_owned(), profile);
-            }
+            let oath_cfg = self.to_oath_client_config()?;
             oath_cfg.save(path)?;
             tracing::debug!("Saved modified configuration to {:?}", path);
         }
 
         Ok(())
+    }
+
+    /// Resolves the target server considering `GlobalArgs` (`--url`, `--token`, `--server`),
+    /// `BANK_*` environment variables, saved profiles, and `services.toml`.
+    pub fn resolve_profile_global(
+        &self,
+        global: &GlobalArgs,
+        server_override: Option<&ServerName>,
+    ) -> Result<(ServerName, ServerProfile)> {
+        let explicit_url = global
+            .url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| non_empty_env(ENV_URL));
+        let explicit_token = global
+            .token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| non_empty_env(ENV_TOKEN));
+
+        if server_override.is_none()
+            && let Some(url_str) = explicit_url
+        {
+            let parsed =
+                Url::parse(&url_str).with_context(|| format!("parsing server URL {url_str:?}"))?;
+            let insecure = is_loopback_host(parsed.host_str());
+            validate_server_url(&parsed, insecure)?;
+            let dir_issuer = ServiceDirectory::load_default().ok().and_then(|d| d.issuer);
+            let name = ServerName::new_unchecked_env();
+            return Ok((
+                name,
+                ServerProfile {
+                    url: parsed,
+                    token: explicit_token,
+                    token_file: None,
+                    issuer: dir_issuer,
+                    credential_helper: self.data.credential_helper.clone(),
+                    credential_key: None,
+                    insecure_http: insecure,
+                },
+            ));
+        }
+
+        let global_srv = global
+            .server
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::parse::<ServerName>)
+            .transpose()?;
+        let env_srv = non_empty_env(ENV_SERVER)
+            .map(|s| s.parse::<ServerName>())
+            .transpose()?;
+        let target_srv = server_override.or(global_srv.as_ref()).or(env_srv.as_ref());
+
+        if let Some(srv) = target_srv {
+            let cfg = self
+                .data
+                .servers
+                .get(srv)
+                .ok_or_else(|| anyhow!("Server \"{}\" does not exist", srv.as_str()))?;
+            return self.finalize_profile(srv.clone(), cfg, explicit_token, global.quiet);
+        }
+
+        if let Ok((name, cfg)) = self.data.default_server() {
+            return self.finalize_profile(name.clone(), cfg, explicit_token, global.quiet);
+        }
+
+        if let Ok(dir) = ServiceDirectory::load_default()
+            && let Some(svc_url) = dir.url_for(BANK_APP.name)
+        {
+            let url = Url::parse(svc_url)
+                .with_context(|| format!("parsing service directory URL {svc_url:?}"))?;
+            let insecure = is_loopback_host(url.host_str());
+            validate_server_url(&url, insecure)?;
+            return Ok((
+                "default".parse()?,
+                ServerProfile {
+                    url,
+                    token: explicit_token,
+                    token_file: None,
+                    issuer: dir.issuer,
+                    credential_helper: self.data.credential_helper.clone(),
+                    credential_key: None,
+                    insecure_http: insecure,
+                },
+            ));
+        }
+
+        Err(anyhow!(
+            "No server configured; run `bank auth login <name> <url>` or set {ENV_URL}"
+        ))
+    }
+
+    fn finalize_profile(
+        &self,
+        name: ServerName,
+        cfg: &ServerConfig,
+        explicit_token: Option<String>,
+        quiet: bool,
+    ) -> Result<(ServerName, ServerProfile)> {
+        let mut profile = cfg.to_oath_profile()?;
+        if profile.credential_helper.is_none() {
+            profile.credential_helper = self.data.credential_helper.clone();
+        }
+        if let Some(tok) = explicit_token {
+            profile.token = Some(tok);
+        } else if cfg.has_inline_token()
+            && !quiet
+            && let Some(path) = &self.path
+        {
+            eprintln!(
+                "warning: legacy plaintext token found in {}; run `bank auth migrate-secrets`",
+                path.display()
+            );
+        }
+        validate_server_url(&profile.url, profile.insecure_http)?;
+        Ok((name, profile))
+    }
+
+    pub fn resolve_cache_global(
+        &self,
+        global: &GlobalArgs,
+        r: &CacheRef,
+    ) -> Result<(ServerName, ServerProfile, CacheName)> {
+        match r {
+            CacheRef::DefaultServer(cache) => {
+                let (name, profile) = self.resolve_profile_global(global, None)?;
+                Ok((name, profile, cache.clone()))
+            }
+            CacheRef::ServerQualified(server, cache) => {
+                let (name, profile) = self.resolve_profile_global(global, Some(server))?;
+                Ok((name, profile, cache.clone()))
+            }
+        }
     }
 
     /// Resolves the target server considering `--server`, `BANK_URL`, and `BANK_TOKEN`.
@@ -192,6 +361,8 @@ impl Config {
                 endpoint: url,
                 token: env_token.map(|token| ServerTokenConfig::Raw { token }),
                 issuer: None,
+                credential_helper: self.data.credential_helper.clone(),
+                credential_key: None,
                 insecure_http: insecure,
             };
             return Ok((name, cfg));
@@ -234,6 +405,23 @@ impl Config {
             }
         }
     }
+}
+
+pub async fn api_client_for_global(global: &GlobalArgs) -> Result<(ServerName, ApiClient)> {
+    let config = Config::load_from(global.config.as_deref())?;
+    let (name, profile) = config.resolve_profile_global(global, None)?;
+    let api = ApiClient::from_oath_profile_async(name.as_str(), &profile).await?;
+    Ok((name, api))
+}
+
+pub async fn api_client_for_cache(
+    global: &GlobalArgs,
+    cache_ref: &CacheRef,
+) -> Result<(ServerName, ServerProfile, ApiClient, CacheName)> {
+    let config = Config::load_from(global.config.as_deref())?;
+    let (name, profile, cache_name) = config.resolve_cache_global(global, cache_ref)?;
+    let api = ApiClient::from_oath_profile_async(name.as_str(), &profile).await?;
+    Ok((name, profile, api, cache_name))
 }
 
 impl Deref for Config {
@@ -320,7 +508,7 @@ fn non_empty_env(name: &str) -> Option<String> {
     env::var(name).ok().filter(|v| !v.trim().is_empty())
 }
 
-fn resolve_config_path(explicit: Option<&Path>) -> Result<PathBuf> {
+pub fn resolve_config_path(explicit: Option<&Path>) -> Result<PathBuf> {
     if let Some(path) = explicit {
         return Ok(path.to_path_buf());
     }
@@ -333,7 +521,7 @@ mod tests {
     use std::os::unix::fs::{PermissionsExt, symlink};
 
     #[test]
-    fn parses_snake_and_kebab_case_and_saves_atomically_preserving_symlink_and_insecure_http() {
+    fn parses_snake_and_kebab_case_and_saves_atomically_without_inline_tokens() {
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("real-config.toml");
         let link = dir.path().join("config.toml");
@@ -369,7 +557,6 @@ mod tests {
             );
         }
 
-        // Symlink itself must remain a symlink pointing to `target`, with 0600 permissions.
         assert!(
             fs::symlink_metadata(&link)
                 .unwrap()
@@ -379,6 +566,12 @@ mod tests {
         let mode = fs::metadata(&target).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
 
+        let raw_saved = fs::read_to_string(&target).unwrap();
+        assert!(
+            !raw_saved.contains("secret-tok"),
+            "config.toml must never serialize inline tokens"
+        );
+
         let reloaded = Config::load_from(Some(&link)).unwrap();
         let lan = reloaded
             .servers
@@ -386,9 +579,7 @@ mod tests {
             .unwrap();
         assert!(lan.insecure_http);
         assert_eq!(lan.issuer.as_deref(), Some("https://auth.example.com/"));
-        assert_eq!(lan.token().unwrap().as_deref(), Some("secret-tok"));
 
-        // Verify oath::client::ClientConfig can also directly read the saved file.
         let oath_reloaded = ClientConfig::load(&link).unwrap();
         assert!(oath_reloaded.servers["lan"].insecure_http);
         assert_eq!(
