@@ -1,15 +1,13 @@
-use std::fs;
-
 use anyhow::{Context, Result, anyhow, bail};
 use clap::Subcommand;
 use oath::cli::{
     AuthLoginArgs, AuthLogoutArgs, AuthProfileCommand, GlobalArgs, Table, emit_output, print_kv,
 };
 use oath::client::{
-    OathSessionStore, ServerProfile, ServiceDirectory, resolve_direct_token, run_device_login,
-    run_ssh_login, run_web_login, validate_server_url,
+    ServerProfile, ServiceDirectory, resolve_direct_token, run_device_login, run_ssh_login,
+    run_web_login, validate_server_url,
 };
-use oath::credentials::{CredentialStore, MigrationReport, legacy_config_sessions_path};
+use oath::credentials::{CredentialStore, MigrationReport};
 use oath::token::unix_now;
 use reqwest::Url;
 use serde_json::{Value, json};
@@ -201,7 +199,6 @@ pub async fn run_logout(global: &GlobalArgs, args: &AuthLogoutArgs) -> Result<()
         && let Some(iss) = prof.and_then(|p| p.issuer.as_deref())
     {
         removed_sso = store.delete_issuer_session(iss)?;
-        let _ = OathSessionStore::remove_default(iss);
     }
 
     let out = json!({
@@ -467,21 +464,6 @@ fn run_migrate_secrets(global: &GlobalArgs) -> Result<()> {
         }
     }
 
-    if let Ok(legacy_sess) = legacy_config_sessions_path()
-        && legacy_sess.exists()
-        && let Ok(sess_store) = OathSessionStore::load(&legacy_sess)
-    {
-        for (iss, entry) in &sess_store.issuers {
-            if !entry.token.trim().is_empty() {
-                store.set_issuer_session(iss, entry.token.trim())?;
-                report.migrated_issuers.push(iss.clone());
-            }
-        }
-        if fs::remove_file(&legacy_sess).is_ok() {
-            report.legacy_sessions_removed = true;
-        }
-    }
-
     emit_output(global, &report, |fmt| {
         print_kv(
             &[
@@ -493,19 +475,7 @@ fn run_migrate_secrets(global: &GlobalArgs) -> Result<()> {
                         report.migrated_profiles.join(", ")
                     },
                 ),
-                (
-                    "Migrated SSO issuers",
-                    if report.migrated_issuers.is_empty() {
-                        "none".into()
-                    } else {
-                        report.migrated_issuers.join(", ")
-                    },
-                ),
                 ("Config cleaned", report.config_rewritten.to_string()),
-                (
-                    "Legacy sessions removed",
-                    report.legacy_sessions_removed.to_string(),
-                ),
             ],
             fmt,
         );

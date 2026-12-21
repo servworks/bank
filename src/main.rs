@@ -2,7 +2,6 @@ use std::process::ExitCode;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use clap_complete::Shell;
 use oath::cli::{AuthLoginArgs, AuthLogoutArgs, GlobalArgs, print_completions};
 
 use bank::client;
@@ -88,8 +87,6 @@ enum Command {
     Logout(AuthLogoutArgs),
     #[command(hide = true)]
     Whoami,
-    #[command(name = "gen-completions", hide = true)]
-    GenCompletions { shell: Shell },
     #[command(hide = true)]
     Push(Push),
     #[command(hide = true)]
@@ -99,8 +96,7 @@ enum Command {
 }
 
 async fn run(cli: Cli) -> Result<()> {
-    if let Command::GenCompletions { shell }
-    | Command::System {
+    if let Command::System {
         command: SystemCommand::Completions { shell },
     } = cli.command
     {
@@ -164,7 +160,6 @@ async fn run(cli: Cli) -> Result<()> {
             client::init_logging()?;
             get_closure::run_args(g, args).await
         }
-        Command::GenCompletions { .. } => unreachable!(),
     }
 }
 
@@ -259,7 +254,7 @@ mod tests {
             &["bank", "login", "prod", "https://bank.example.com"],
             &["bank", "logout", "--sso"],
             &["bank", "whoami", "--json"],
-            &["bank", "gen-completions", "bash"],
+            &["bank", "system", "completions", "bash"],
             &["bank", "push", "public", "/nix/store/aaa-test"],
             &["bank", "use", "public"],
             &["bank", "get-closure", "/nix/store/aaa-test"],

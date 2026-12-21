@@ -36,9 +36,9 @@ in {
     doCheck = false;
     postInstall = pkgs.lib.optionalString (pkgs.stdenv.hostPlatform == pkgs.stdenv.buildPlatform) ''
       installShellCompletion --cmd bank \
-        --bash <($out/bin/bank gen-completions bash) \
-        --zsh <($out/bin/bank gen-completions zsh) \
-        --fish <($out/bin/bank gen-completions fish)
+        --bash <($out/bin/bank system completions bash) \
+        --zsh <($out/bin/bank system completions zsh) \
+        --fish <($out/bin/bank system completions fish)
     '';
     meta.mainProgram = "bank";
   });
