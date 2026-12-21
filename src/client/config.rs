@@ -192,11 +192,11 @@ impl Config {
     }
 
     /// Atomically persists non-secret server profiles with `0600` permissions via
-    /// `oath::client::ClientConfig` (never writing inline tokens under `$XDG_CONFIG_HOME`).
+    /// `oath::client::ClientConfig` (auto-migrating any legacy inline tokens first).
     pub fn save(&self) -> Result<()> {
         if let Some(path) = &self.path {
             let oath_cfg = self.to_oath_client_config()?;
-            oath_cfg.save(path)?;
+            oath_cfg.save_for(BANK_APP, path)?;
             tracing::debug!("Saved modified configuration to {:?}", path);
         }
 

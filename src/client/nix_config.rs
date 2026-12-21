@@ -92,6 +92,17 @@ impl NixConfig {
         self.prepend_to_list("trusted-public-keys", public_key, CACHE_NIXOS_ORG_KEY);
     }
 
+    /// Returns the currently configured `netrc-file` path, if any.
+    pub fn netrc_file(&self) -> Option<&str> {
+        self.lines.iter().find_map(|l| match l {
+            Line::KV { key, value, .. } if key == "netrc-file" => {
+                let trimmed = value.trim();
+                (!trimmed.is_empty()).then_some(trimmed)
+            }
+            _ => None,
+        })
+    }
+
     /// Sets the netrc-file config.
     pub fn set_netrc_file(&mut self, path: &str) {
         if let Some(kv) = self.find_key("netrc-file") {

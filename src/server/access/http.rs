@@ -192,7 +192,7 @@ pub async fn is_jti_revoked_chain(db: &DatabaseConnection, start_jti: &str) -> S
             return Ok(false);
         };
         if !visited.insert(jti.clone()) {
-            return Ok(false);
+            return Ok(true);
         }
         let Some(row) = TokenEntity::find_by_id(jti)
             .one(db)
@@ -206,7 +206,7 @@ pub async fn is_jti_revoked_chain(db: &DatabaseConnection, start_jti: &str) -> S
         }
         current = row.parent_jti;
     }
-    Ok(false)
+    Ok(current.is_some())
 }
 
 /// Applies strict `Authorization` JWS auth, falling back to `[auth.proxy]` only when no

@@ -3,13 +3,13 @@ use std::process::ExitCode;
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use clap_complete::Shell;
-use oath::cli::{AuthLogoutArgs, GlobalArgs, print_completions};
+use oath::cli::{AuthLoginArgs, AuthLogoutArgs, GlobalArgs, print_completions};
 
 use bank::client;
 use bank::client::cli::bank_exit_code;
 use bank::client::command::{
     artifact::{self, ArtifactAction},
-    auth::{self, AuthCommand, BankLoginArgs},
+    auth::{self, AuthCommand},
     cache::{self, CacheCommand},
     get_closure::{self, GetClosure},
     nix::{self, NixCommand},
@@ -83,7 +83,7 @@ enum Command {
     },
 
     #[command(hide = true)]
-    Login(BankLoginArgs),
+    Login(AuthLoginArgs),
     #[command(hide = true)]
     Logout(AuthLogoutArgs),
     #[command(hide = true)]
@@ -305,6 +305,83 @@ mod tests {
 
         for argv in cases {
             Cli::try_parse_from(*argv).unwrap_or_else(|e| panic!("failed to parse {argv:?}: {e}"));
+        }
+    }
+
+    #[test]
+    fn cache_upstream_add_and_edit_do_not_hijack_global_url() {
+        use bank::client::command::cache::{CacheCommand, UpstreamAction};
+
+        let add_cli = Cli::try_parse_from([
+            "bank",
+            "cache",
+            "upstream",
+            "add",
+            "public",
+            "https://third-party.example",
+        ])
+        .unwrap();
+        assert!(add_cli.global.url.is_none());
+        match add_cli.command {
+            Command::Cache {
+                command: CacheCommand::Upstream(u),
+            } => match u.action {
+                UpstreamAction::Add { upstream_url, .. } => {
+                    assert_eq!(upstream_url, "https://third-party.example");
+                }
+                other => panic!("unexpected upstream action: {other:?}"),
+            },
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let edit_cli = Cli::try_parse_from([
+            "bank",
+            "cache",
+            "upstream",
+            "edit",
+            "public",
+            "1",
+            "--upstream-url",
+            "https://third-party.example",
+        ])
+        .unwrap();
+        assert!(edit_cli.global.url.is_none());
+        match edit_cli.command {
+            Command::Cache {
+                command: CacheCommand::Upstream(u),
+            } => match u.action {
+                UpstreamAction::Edit { upstream_url, .. } => {
+                    assert_eq!(upstream_url.as_deref(), Some("https://third-party.example"));
+                }
+                other => panic!("unexpected upstream action: {other:?}"),
+            },
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let both_cli = Cli::try_parse_from([
+            "bank",
+            "--url",
+            "https://bank.example",
+            "cache",
+            "upstream",
+            "edit",
+            "public",
+            "1",
+            "--upstream-url",
+            "https://third-party.example",
+        ])
+        .unwrap();
+        assert_eq!(both_cli.global.url.as_deref(), Some("https://bank.example"));
+        match both_cli.command {
+            Command::Cache {
+                command: CacheCommand::Upstream(u),
+            } => match u.action {
+                UpstreamAction::Edit { upstream_url, .. } => {
+                    assert_eq!(upstream_url.as_deref(), Some("https://third-party.example"));
+                }
+                other => panic!("unexpected upstream action: {other:?}"),
+            },
+            other => panic!("unexpected command: {other:?}"),
         }
     }
 }

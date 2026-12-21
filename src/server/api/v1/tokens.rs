@@ -17,6 +17,7 @@ use sea_orm::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::server::access::http::is_jti_revoked_chain;
 use crate::server::access::{CachePermission, Token};
 use crate::server::admin::command::token::revoke_token_in_db;
 use crate::server::api::v1::auth::serialize_token_permissions;
@@ -210,7 +211,10 @@ async fn create_token(
         )
         .map_err(ServerError::from)?;
 
-    let jti = token.jti().unwrap().to_owned();
+    let jti = token
+        .jti()
+        .ok_or_else(|| ServerError::from(ErrorKind::InternalServerError))?
+        .to_owned();
     let label = req
         .name
         .as_deref()
@@ -328,6 +332,13 @@ async fn rotate_token(
     if existing.revoked {
         return Err(ErrorKind::Conflict("cannot rotate a revoked token".to_owned()).into());
     }
+    if let Some(ref pj) = existing.parent_jti
+        && is_jti_revoked_chain(db, pj).await?
+    {
+        return Err(
+            ErrorKind::Conflict("cannot rotate a token with a revoked parent".to_owned()).into(),
+        );
+    }
 
     let perms: StoredPermissions = existing
         .permissions_json
@@ -362,7 +373,10 @@ async fn rotate_token(
         )
         .map_err(ServerError::from)?;
 
-    let new_jti = token.jti().unwrap().to_owned();
+    let new_jti = token
+        .jti()
+        .ok_or_else(|| ServerError::from(ErrorKind::InternalServerError))?
+        .to_owned();
     let expires_at = DateTime::from_timestamp(token.expires_at_unix(), 0);
     let now = Utc::now();
     let created_by = req_state.auth.username().map(str::to_owned);
@@ -388,7 +402,7 @@ async fn rotate_token(
         permissions_json: Set(Some(permissions_json)),
         alg: Set(Some(alg.to_string())),
         created_by: Set(created_by.clone()),
-        parent_jti: Set(None),
+        parent_jti: Set(existing.parent_jti.clone()),
         last_used_at: Set(None),
     })
     .exec(&txn)

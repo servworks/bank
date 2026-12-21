@@ -747,3 +747,375 @@ async fn critical_pins_narinfo_nar_xdg_state_netrc_and_cli_json_regression() -> 
 
     Ok(())
 }
+
+#[tokio::test]
+async fn hard_delete_requires_admin_even_with_destroy_cache_perm() -> Result<()> {
+    let s = spawn_server().await?;
+    let raw_key = [0x33u8; 64];
+    let now_s = Utc::now().timestamp();
+
+    let mut destroyer_caches = IndexMap::new();
+    destroyer_caches.insert(
+        CacheNamePattern::new("scratch-nonadmin".to_owned())?,
+        pq::ServworksBankCachePerm::from(&CachePermission {
+            pull: true,
+            destroy_cache: true,
+            ..Default::default()
+        }),
+    );
+    let destroyer_claims = pq::ServworksClaims {
+        sub: "destroyer".to_owned(),
+        iss: Some("https://auth.test/".to_owned()),
+        aud: Some(pq::Audience::One("bank".to_owned())),
+        iat: Some(now_s),
+        nbf: Some(now_s - 5),
+        exp: now_s + 3600,
+        jti: Some(uuid::Uuid::new_v4().to_string()),
+        groups: Vec::new(),
+        servworks: Some(pq::ServworksNamespace {
+            admin: false,
+            groups: Vec::new(),
+            bank: Some(pq::ServworksBankClaims {
+                caches: destroyer_caches,
+            }),
+        }),
+        legacy_bank: None,
+    };
+    let destroyer_token = pq::sign_hs512(&destroyer_claims, &raw_key)?;
+
+    let create_req = json!({
+        "keypair": "Generate",
+        "is_public": true,
+        "store_dir": "/nix/store",
+        "priority": 41,
+        "upstream_cache_key_names": []
+    });
+    assert_eq!(
+        s.client
+            .post(format!(
+                "{}/_api/v1/cache-config/scratch-nonadmin",
+                s.base_url
+            ))
+            .bearer_auth(&s.admin_token)
+            .json(&create_req)
+            .send()
+            .await?
+            .status(),
+        StatusCode::CREATED
+    );
+
+    assert_eq!(
+        s.client
+            .delete(format!(
+                "{}/api/v1/caches/scratch-nonadmin?hard=true",
+                s.base_url
+            ))
+            .send()
+            .await?
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    assert_eq!(
+        s.client
+            .delete(format!(
+                "{}/api/v1/caches/scratch-nonadmin?hard=true",
+                s.base_url
+            ))
+            .bearer_auth(&destroyer_token)
+            .send()
+            .await?
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    assert_eq!(
+        s.client
+            .delete(format!("{}/api/v1/caches/scratch-nonadmin", s.base_url))
+            .bearer_auth(&destroyer_token)
+            .send()
+            .await?
+            .status(),
+        StatusCode::OK
+    );
+
+    assert_eq!(
+        s.client
+            .post(format!(
+                "{}/api/v1/caches/scratch-nonadmin/restore",
+                s.base_url
+            ))
+            .bearer_auth(&s.admin_token)
+            .send()
+            .await?
+            .status(),
+        StatusCode::OK
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn revocation_chain_fail_closed_and_rotate_preserves_parent_jti() -> Result<()> {
+    use bank::server::access::http::is_jti_revoked_chain;
+    use bank::server::database::entity::token::{self, Entity as TokenEntity};
+    use sea_orm::ActiveValue::Set;
+    use sea_orm::EntityTrait;
+
+    let s = spawn_server().await?;
+    let db = Database::connect(&s._config.database.url).await?;
+    let now = Utc::now();
+
+    let insert_tok = |jti: &str, parent: Option<&str>, revoked: bool| token::ActiveModel {
+        jti: Set(jti.to_owned()),
+        name: Set(jti.to_owned()),
+        subject: Set("alice".to_owned()),
+        expires_at: Set(Some(now + chrono::Duration::hours(1))),
+        revoked: Set(revoked),
+        created_at: Set(now),
+        permissions_json: Set(Some(
+            json!({ "admin": false, "caches": { "public": { "read": true } } }).to_string(),
+        )),
+        alg: Set(Some("HS512".to_owned())),
+        created_by: Set(Some("admin".to_owned())),
+        parent_jti: Set(parent.map(ToOwned::to_owned)),
+        last_used_at: Set(None),
+    };
+
+    // Valid 16-hop chain: hop-0 -> hop-1 -> ... -> hop-15 (parent = None).
+    for i in (0..16).rev() {
+        let parent = (i + 1 < 16).then(|| format!("hop-{}", i + 1));
+        TokenEntity::insert(insert_tok(&format!("hop-{i}"), parent.as_deref(), false))
+            .exec(&db)
+            .await?;
+    }
+    assert!(!is_jti_revoked_chain(&db, "hop-0").await?);
+
+    // 17-hop chain exceeds depth cap and must fail closed.
+    TokenEntity::insert(insert_tok("deep-16", None, false))
+        .exec(&db)
+        .await?;
+    for i in (0..16).rev() {
+        let parent = format!("deep-{}", i + 1);
+        TokenEntity::insert(insert_tok(&format!("deep-{i}"), Some(&parent), false))
+            .exec(&db)
+            .await?;
+    }
+    assert!(is_jti_revoked_chain(&db, "deep-0").await?);
+
+    // Self-loop and 2-node cycle must both fail closed.
+    TokenEntity::insert(insert_tok("cyc-self", Some("cyc-self"), false))
+        .exec(&db)
+        .await?;
+    assert!(is_jti_revoked_chain(&db, "cyc-self").await?);
+
+    TokenEntity::insert(insert_tok("cyc-a", Some("cyc-b"), false))
+        .exec(&db)
+        .await?;
+    TokenEntity::insert(insert_tok("cyc-b", Some("cyc-a"), false))
+        .exec(&db)
+        .await?;
+    assert!(is_jti_revoked_chain(&db, "cyc-a").await?);
+
+    // Rotating a child token preserves parent_jti and rejects rotation if parent is revoked.
+    TokenEntity::insert(insert_tok("parent-root", None, false))
+        .exec(&db)
+        .await?;
+    TokenEntity::insert(insert_tok("child-1", Some("parent-root"), false))
+        .exec(&db)
+        .await?;
+    TokenEntity::insert(insert_tok("child-2", Some("parent-root"), false))
+        .exec(&db)
+        .await?;
+
+    let rot_resp = s
+        .client
+        .post(format!("{}/api/v1/tokens/child-1/rotate", s.base_url))
+        .bearer_auth(&s.admin_token)
+        .json(&json!({}))
+        .send()
+        .await?;
+    assert_eq!(rot_resp.status(), StatusCode::CREATED);
+    let rot_json: Value = rot_resp.json().await?;
+    let rotated_jti = rot_json["jti"].as_str().unwrap().to_owned();
+    let rotated_jwt = rot_json["token"].as_str().unwrap().to_owned();
+
+    let rotated_row = TokenEntity::find_by_id(rotated_jti)
+        .one(&db)
+        .await?
+        .expect("rotated token row missing");
+    assert_eq!(rotated_row.parent_jti.as_deref(), Some("parent-root"));
+
+    assert_eq!(
+        s.client
+            .get(format!("{}/api/v1/auth/whoami", s.base_url))
+            .bearer_auth(&rotated_jwt)
+            .send()
+            .await?
+            .status(),
+        StatusCode::OK
+    );
+
+    assert_eq!(
+        s.client
+            .delete(format!("{}/api/v1/tokens/parent-root", s.base_url))
+            .bearer_auth(&s.admin_token)
+            .send()
+            .await?
+            .status(),
+        StatusCode::OK
+    );
+
+    assert_eq!(
+        s.client
+            .get(format!("{}/api/v1/auth/whoami", s.base_url))
+            .bearer_auth(&rotated_jwt)
+            .send()
+            .await?
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    assert_eq!(
+        s.client
+            .post(format!("{}/api/v1/tokens/child-2/rotate", s.base_url))
+            .bearer_auth(&s.admin_token)
+            .json(&json!({}))
+            .send()
+            .await?
+            .status(),
+        StatusCode::CONFLICT
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn nix_use_migrates_existing_netrc_warns_short_lived_and_login_preserves_sso() -> Result<()> {
+    let s = spawn_server().await?;
+    let bin = env!("CARGO_BIN_EXE_bank");
+
+    let xdg_cfg = s.dir.path().join("xdg-config");
+    let xdg_state = s.dir.path().join("xdg-state");
+    let xdg_rt = s.dir.path().join("xdg-rt");
+
+    // Pre-populate both ~/.config/nix/netrc and a custom netrc-file referenced in nix.conf.
+    let nix_cfg_dir = xdg_cfg.join("nix");
+    fs::create_dir_all(&nix_cfg_dir)?;
+    let custom_netrc = s.dir.path().join("custom.netrc");
+    fs::write(
+        &custom_netrc,
+        "machine custom.private.example login bob password custom-secret\n",
+    )?;
+    fs::write(
+        nix_cfg_dir.join("netrc"),
+        "machine legacy.private.example login alice password legacy-secret\n",
+    )?;
+    fs::write(
+        nix_cfg_dir.join("nix.conf"),
+        format!("netrc-file = {}\n", custom_netrc.display()),
+    )?;
+
+    // Login with --issuer must not write plaintext sessions.toml or overwrite Gate SSO session.
+    let mut child = Command::new(bin)
+        .env("XDG_CONFIG_HOME", &xdg_cfg)
+        .env("XDG_STATE_HOME", &xdg_state)
+        .env("XDG_RUNTIME_DIR", &xdg_rt)
+        .args([
+            "auth",
+            "login",
+            "local",
+            &s.base_url,
+            "--token-stdin",
+            "--issuer",
+            "https://gate.example",
+            "--set-default",
+            "--json",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(s.admin_token.as_bytes())
+        .await?;
+    let login_out = child.wait_with_output().await?;
+    assert!(
+        login_out.status.success(),
+        "auth login failed: {}",
+        String::from_utf8_lossy(&login_out.stderr)
+    );
+    assert!(!xdg_state.join("oath/sessions.toml").exists());
+    let tokens_toml = fs::read_to_string(xdg_state.join("oath/tokens.toml"))?;
+    assert!(!tokens_toml.contains("https://gate.example"));
+
+    // First `bank nix use` migrates both legacy and configured netrc hosts and warns on <24h JWT.
+    let use_out = Command::new(bin)
+        .env("XDG_CONFIG_HOME", &xdg_cfg)
+        .env("XDG_STATE_HOME", &xdg_state)
+        .env("XDG_RUNTIME_DIR", &xdg_rt)
+        .args(["nix", "use", "packages", "--json"])
+        .output()
+        .await?;
+    assert!(
+        use_out.status.success(),
+        "nix use failed: {}",
+        String::from_utf8_lossy(&use_out.stderr)
+    );
+    let stderr_str = String::from_utf8_lossy(&use_out.stderr);
+    assert!(
+        stderr_str.contains("short-lived"),
+        "expected short-lived token warning on stderr, got: {stderr_str}"
+    );
+
+    let state_netrc = xdg_state.join("bank/netrc");
+    let netrc_content = fs::read_to_string(&state_netrc)?;
+    assert!(netrc_content.contains("machine custom.private.example"));
+    assert!(netrc_content.contains("password custom-secret"));
+    assert!(netrc_content.contains("machine legacy.private.example"));
+    assert!(netrc_content.contains("password legacy-secret"));
+    assert!(netrc_content.contains("machine 127.0.0.1"));
+    assert!(netrc_content.contains(&s.admin_token));
+
+    // `--quiet` suppresses the short-lived token warning.
+    let quiet_out = Command::new(bin)
+        .env("XDG_CONFIG_HOME", &xdg_cfg)
+        .env("XDG_STATE_HOME", &xdg_state)
+        .env("XDG_RUNTIME_DIR", &xdg_rt)
+        .args(["nix", "use", "packages", "--quiet"])
+        .output()
+        .await?;
+    assert!(quiet_out.status.success());
+    assert!(!String::from_utf8_lossy(&quiet_out.stderr).contains("short-lived"));
+
+    // Legacy inline token in config.toml is auto-migrated on profile save rather than wiped.
+    let bank_cfg_path = xdg_cfg.join("bank/config.toml");
+    fs::write(
+        &bank_cfg_path,
+        format!(
+            "default-server = \"legacy\"\n\n[servers.legacy]\nendpoint = \"{}\"\ntoken = \"inline-legacy-secret\"\n",
+            s.base_url
+        ),
+    )?;
+    let prof_use = Command::new(bin)
+        .env("XDG_CONFIG_HOME", &xdg_cfg)
+        .env("XDG_STATE_HOME", &xdg_state)
+        .env("XDG_RUNTIME_DIR", &xdg_rt)
+        .args(["auth", "profile", "use", "legacy", "--json"])
+        .output()
+        .await?;
+    assert!(
+        prof_use.status.success(),
+        "profile use failed: {}",
+        String::from_utf8_lossy(&prof_use.stderr)
+    );
+    assert!(!fs::read_to_string(&bank_cfg_path)?.contains("inline-legacy-secret"));
+    assert!(
+        fs::read_to_string(xdg_state.join("oath/tokens.toml"))?.contains("inline-legacy-secret")
+    );
+
+    Ok(())
+}

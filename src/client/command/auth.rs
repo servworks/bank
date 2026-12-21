@@ -1,14 +1,13 @@
 use std::fs;
-use std::io::{self, Read};
 
 use anyhow::{Context, Result, anyhow, bail};
-use clap::{Args, Subcommand};
+use clap::Subcommand;
 use oath::cli::{
     AuthLoginArgs, AuthLogoutArgs, AuthProfileCommand, GlobalArgs, Table, emit_output, print_kv,
 };
 use oath::client::{
     OathSessionStore, ServerProfile, ServiceDirectory, resolve_direct_token, run_device_login,
-    run_ssh_login, run_web_login,
+    run_ssh_login, run_web_login, validate_server_url,
 };
 use oath::credentials::{CredentialStore, MigrationReport, legacy_config_sessions_path};
 use oath::token::unix_now;
@@ -19,21 +18,13 @@ use crate::client::api::ApiClient;
 use crate::client::command::ssh_key::{self, SshKeyAction};
 use crate::client::command::token::{self, TokenAction};
 use crate::client::config::{BANK_APP, Config, api_client_for_global, resolve_config_path};
+use crate::client::decode_jwt_exp_sub;
 use crate::server::access::ssh_auth::SSH_LOGIN_NAMESPACE;
-
-#[derive(Debug, Clone, Args)]
-pub struct BankLoginArgs {
-    #[command(flatten)]
-    pub base: AuthLoginArgs,
-    /// Read bearer token from standard input
-    #[arg(long, conflicts_with_all = ["web", "ssh", "device"])]
-    pub token_stdin: bool,
-}
 
 #[derive(Debug, Subcommand)]
 pub enum AuthCommand {
     /// Authenticate and store a server profile and credential
-    Login(BankLoginArgs),
+    Login(AuthLoginArgs),
     /// Remove stored credentials for a server profile
     Logout(AuthLogoutArgs),
     /// Show the authenticated identity and granted cache permissions
@@ -72,13 +63,25 @@ pub async fn run(global: &GlobalArgs, command: AuthCommand) -> Result<()> {
     }
 }
 
-pub async fn run_login(global: &GlobalArgs, args: &BankLoginArgs) -> Result<()> {
-    let base_args = &args.base;
-    let profile_name = base_args
+pub async fn run_login(global: &GlobalArgs, args: &AuthLoginArgs) -> Result<()> {
+    let env_server = std::env::var(BANK_APP.env_server())
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let profile_name = args
         .name
         .clone()
+        .or_else(|| global.server.clone())
+        .or(env_server)
         .unwrap_or_else(|| "default".to_owned());
-    let raw_url = match base_args.url.as_deref() {
+    let env_url = std::env::var(BANK_APP.env_url())
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let raw_url = match args
+        .url
+        .as_deref()
+        .or(global.url.as_deref())
+        .or(env_url.as_deref())
+    {
         Some(u) => u.to_owned(),
         None => {
             let dir = ServiceDirectory::load_default().unwrap_or_default();
@@ -90,53 +93,53 @@ pub async fn run_login(global: &GlobalArgs, args: &BankLoginArgs) -> Result<()> 
         }
     };
     let url = Url::parse(&raw_url).with_context(|| format!("invalid URL {raw_url:?}"))?;
+    validate_server_url(&url, args.insecure_http)?;
     let base_url = url.as_str().trim_end_matches('/');
 
-    let token = if base_args.web {
+    let token = if args.web {
         Some(run_web_login(&url).await?)
-    } else if base_args.ssh {
-        Some(run_ssh_login(&url, SSH_LOGIN_NAMESPACE, base_args.identity.as_deref()).await?)
-    } else if base_args.device {
+    } else if args.ssh {
+        Some(run_ssh_login(&url, SSH_LOGIN_NAMESPACE, args.identity.as_deref()).await?)
+    } else if args.device {
         let dev_url = Url::parse(&format!("{base_url}/oauth2/device_authorization"))?;
         let tok_url = Url::parse(&format!("{base_url}/oauth2/token"))?;
         Some(run_device_login(&dev_url, &tok_url, BANK_APP.name, Some("openid profile")).await?)
     } else if args.token_stdin {
-        let mut buf = String::new();
-        io::stdin().read_to_string(&mut buf)?;
-        let trimmed = buf.trim().to_owned();
-        if trimmed.is_empty() {
-            bail!("no token read from stdin");
+        if args.token.is_some() {
+            bail!("--token-stdin cannot be combined with a positional token argument");
         }
-        Some(trimmed)
+        resolve_direct_token(BANK_APP, Some("-"))?
+    } else if args.token.is_some() {
+        resolve_direct_token(BANK_APP, args.token.as_deref())?
+    } else if let Some(ref gtok) = global.token
+        && !gtok.trim().is_empty()
+    {
+        Some(gtok.trim().to_owned())
     } else {
-        resolve_direct_token(BANK_APP, base_args.token.as_deref())?
+        resolve_direct_token(BANK_APP, None)?
     };
 
     let cfg_path = resolve_config_path(global.config.as_deref())?;
     let legacy_cfg = Config::load_from(Some(&cfg_path))?;
     let mut cfg = legacy_cfg.to_oath_client_config()?;
-    let mut profile = ServerProfile::new(url.clone(), None, base_args.insecure_http)?;
-    let effective_issuer = base_args
+    let mut profile = ServerProfile::new(url.clone(), None, args.insecure_http)?;
+    let effective_issuer = args
         .issuer
         .clone()
         .or_else(|| ServiceDirectory::load_default().ok().and_then(|d| d.issuer));
-    profile.issuer = effective_issuer.clone();
+    profile.issuer = effective_issuer;
     let store = CredentialStore::new(cfg.credential_helper.as_ref());
 
     if let Some(ref tok) = token {
         store.set_profile_token(BANK_APP.name, &profile_name, None, tok, Some(base_url))?;
-        if let Some(ref iss) = base_args.issuer {
-            store.set_issuer_session(iss, tok)?;
-            OathSessionStore::save_default_jwt(iss, tok)?;
-        }
     }
 
-    let make_default = base_args.set_default || cfg.default_server.is_none();
+    let make_default = args.set_default || cfg.default_server.is_none();
     cfg.servers.insert(profile_name.clone(), profile);
     if make_default {
         cfg.default_server = Some(profile_name.clone());
     }
-    cfg.save(&cfg_path)?;
+    cfg.save_for(BANK_APP, &cfg_path)?;
 
     let out = json!({
         "profile": profile_name,
@@ -281,28 +284,6 @@ pub async fn run_whoami(global: &GlobalArgs) -> Result<()> {
     })
 }
 
-fn decode_jwt_exp_sub(token: &str) -> (u64, Option<String>) {
-    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-    let Some(payload_b64) = token.split('.').nth(1) else {
-        return (unix_now().saturating_add(86_400), None);
-    };
-    let Ok(bytes) = URL_SAFE_NO_PAD.decode(payload_b64) else {
-        return (unix_now().saturating_add(86_400), None);
-    };
-    let Ok(val) = serde_json::from_slice::<Value>(&bytes) else {
-        return (unix_now().saturating_add(86_400), None);
-    };
-    let exp = val
-        .get("exp")
-        .and_then(Value::as_u64)
-        .unwrap_or_else(|| unix_now().saturating_add(86_400));
-    let sub = val
-        .get("sub")
-        .and_then(Value::as_str)
-        .map(ToOwned::to_owned);
-    (exp, sub)
-}
-
 async fn run_status(global: &GlobalArgs) -> Result<()> {
     let cfg_path = resolve_config_path(global.config.as_deref())?;
     let cfg = Config::load_from(Some(&cfg_path))?;
@@ -317,7 +298,7 @@ async fn run_status(global: &GlobalArgs) -> Result<()> {
     if let Some(ref tok) = token {
         let (exp, sub) = decode_jwt_exp_sub(tok);
         subject = sub;
-        expires_in = Some((exp as i64) - (unix_now() as i64));
+        expires_in = exp.map(|e| (e as i64) - (unix_now() as i64));
     }
     if let Ok(api) = ApiClient::from_oath_profile_async(name.as_str(), &prof).await {
         reachable = api.whoami().await.is_ok() || api.get_json_segments(&["healthz"]).await.is_ok();
@@ -425,7 +406,7 @@ fn run_profile(global: &GlobalArgs, cmd: &AuthProfileCommand) -> Result<()> {
         }
         AuthProfileCommand::Use { name } => {
             cfg.set_default(name)?;
-            cfg.save(&cfg_path)?;
+            cfg.save_for(BANK_APP, &cfg_path)?;
             let out = json!({ "default_server": name });
             emit_output(global, &out, |fmt| {
                 print_kv(&[("Default profile", name.clone())], fmt);
@@ -436,7 +417,7 @@ fn run_profile(global: &GlobalArgs, cmd: &AuthProfileCommand) -> Result<()> {
             if !cfg.remove_profile(name) {
                 bail!("server profile {name:?} not found");
             }
-            cfg.save(&cfg_path)?;
+            cfg.save_for(BANK_APP, &cfg_path)?;
             let store = CredentialStore::new(
                 prof.as_ref()
                     .and_then(|p| p.credential_helper.as_ref())
@@ -481,7 +462,7 @@ fn run_migrate_secrets(global: &GlobalArgs) -> Result<()> {
             }
         }
         if changed {
-            oath_cfg.save(&cfg_path)?;
+            oath_cfg.save_for(BANK_APP, &cfg_path)?;
             report.config_rewritten = true;
         }
     }

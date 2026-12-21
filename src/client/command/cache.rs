@@ -78,7 +78,8 @@ pub enum UpstreamAction {
     #[clap(alias = "create")]
     Add {
         cache: CacheRef,
-        url: String,
+        #[clap(value_name = "URL")]
+        upstream_url: String,
         #[clap(long = "public-key", value_name = "NAME:BASE64")]
         public_keys: Vec<String>,
         #[clap(long, default_value = "40")]
@@ -95,8 +96,8 @@ pub enum UpstreamAction {
     Edit {
         cache: CacheRef,
         id: i64,
-        #[clap(long)]
-        url: Option<String>,
+        #[clap(long = "upstream-url", value_name = "URL")]
+        upstream_url: Option<String>,
         #[clap(long = "public-key", value_name = "NAME:BASE64")]
         public_keys: Option<Vec<String>>,
         #[clap(long)]
@@ -625,7 +626,7 @@ async fn run_upstream(global: &GlobalArgs, sub: UpstreamCmd) -> Result<()> {
         }
         UpstreamAction::Add {
             cache,
-            url,
+            upstream_url,
             public_keys,
             priority,
             disabled,
@@ -634,7 +635,7 @@ async fn run_upstream(global: &GlobalArgs, sub: UpstreamCmd) -> Result<()> {
         } => {
             let (_, _, api, cache_name) = api_client_for_cache(global, &cache).await?;
             let body = json!({
-                "url": url,
+                "url": upstream_url,
                 "public_keys": public_keys,
                 "priority": priority,
                 "enabled": !disabled,
@@ -651,7 +652,10 @@ async fn run_upstream(global: &GlobalArgs, sub: UpstreamCmd) -> Result<()> {
                 print_kv(
                     &[
                         ("ID", data["id"].as_i64().unwrap_or(0).to_string()),
-                        ("URL", data["url"].as_str().unwrap_or(&url).to_owned()),
+                        (
+                            "URL",
+                            data["url"].as_str().unwrap_or(&upstream_url).to_owned(),
+                        ),
                     ],
                     fmt,
                 );
@@ -660,7 +664,7 @@ async fn run_upstream(global: &GlobalArgs, sub: UpstreamCmd) -> Result<()> {
         UpstreamAction::Edit {
             cache,
             id,
-            url,
+            upstream_url,
             public_keys,
             priority,
             enable,
@@ -673,7 +677,7 @@ async fn run_upstream(global: &GlobalArgs, sub: UpstreamCmd) -> Result<()> {
             }
             let (_, _, api, cache_name) = api_client_for_cache(global, &cache).await?;
             let mut body = serde_json::Map::new();
-            if let Some(v) = url {
+            if let Some(v) = upstream_url {
                 body.insert("url".to_owned(), json!(v));
             }
             if let Some(v) = public_keys {

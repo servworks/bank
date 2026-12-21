@@ -181,8 +181,13 @@ pub(crate) async fn destroy_cache(
 ) -> ServerResult<()> {
     let database = state.database().await?;
     let cache = if query.hard {
-        let perm = req_state.auth.get_permission_for_cache(&cache_name, false);
-        perm.require_destroy_cache()?;
+        if !req_state.auth.is_admin() {
+            return if req_state.auth.token().is_some() {
+                Err(crate::server::access::Error::PermissionDenied.into())
+            } else {
+                Err(ErrorKind::Unauthorized.into())
+            };
+        }
         Cache::find()
             .filter(cache::Column::Name.eq(cache_name.as_str()))
             .one(database)

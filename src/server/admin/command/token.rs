@@ -8,6 +8,7 @@ use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use clap::{Parser, Subcommand, ValueEnum};
 use humantime::Duration;
 use oath::cli::{GlobalArgs, Table, emit_output, print_kv};
+use oath::token::{pubkey_path_for, write_secret_file};
 use sea_orm::ActiveValue::Set;
 use sea_orm::{Database, DatabaseConnection, EntityTrait, QueryOrder};
 use serde::Serialize;
@@ -163,7 +164,7 @@ pub fn run_keygen(global: &GlobalArgs, alg: KeyAlgArg, out: Option<PathBuf>) -> 
         KeyAlgArg::Hs512 => {
             let secret = pq::keygen_hs512();
             if let Some(path) = out {
-                write_atomic_file(&path, format!("{secret}\n").as_bytes(), 0o600)?;
+                write_secret_file(&path, &secret)?;
                 let val = json!({
                     "alg": pq::ALG_HS512,
                     "path": path.display().to_string(),
@@ -192,8 +193,8 @@ pub fn run_keygen(global: &GlobalArgs, alg: KeyAlgArg, out: Option<PathBuf>) -> 
         KeyAlgArg::Mldsa65 => {
             let (seed, pubkey) = pq::keygen_mldsa65();
             if let Some(path) = out {
-                let pub_path = PathBuf::from(format!("{}.pub", path.display()));
-                write_atomic_file(&path, format!("{seed}\n").as_bytes(), 0o600)?;
+                let pub_path = pubkey_path_for(&path);
+                write_secret_file(&path, &seed)?;
                 write_atomic_file(&pub_path, format!("{pubkey}\n").as_bytes(), 0o644)?;
                 let val = json!({
                     "alg": pq::ALG_MLDSA65,
@@ -216,7 +217,16 @@ pub fn run_keygen(global: &GlobalArgs, alg: KeyAlgArg, out: Option<PathBuf>) -> 
                     "secret": seed,
                     "pubkey": pubkey,
                 });
-                println!("{}", serde_json::to_string_pretty(&val)?);
+                emit_output(global, &val, |fmt| {
+                    print_kv(
+                        &[
+                            ("Alg", pq::ALG_MLDSA65.to_owned()),
+                            ("Secret", seed.clone()),
+                            ("Public key", pubkey.clone()),
+                        ],
+                        fmt,
+                    );
+                })?;
             }
         }
     }
@@ -338,7 +348,10 @@ pub async fn run(config: Config, action: TokenAction, global: &GlobalArgs) -> Re
                 resolved.audiences.as_ref(),
             )?;
 
-            let jti = token.jti().unwrap().to_string();
+            let jti = token
+                .jti()
+                .ok_or_else(|| anyhow!("generated token is missing jti claim"))?
+                .to_string();
             let expires_at = DateTime::from_timestamp(token.expires_at_unix(), 0);
             let label = args.name.unwrap_or_else(|| args.sub.clone());
             let permissions_json = serialize_token_permissions(token.is_admin(), token.caches());

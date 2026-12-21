@@ -24,7 +24,7 @@ let
   common = {
     inherit src nativeBuildInputs buildInputs;
     pname = "bank";
-    version = "0.1.7";
+    version = (builtins.fromTOML (builtins.readFile (root + "/Cargo.toml"))).package.version;
     strictDeps = true;
     BANK_DISTRIBUTOR = "bank";
     installCargoArtifactsMode = "use-zstd";

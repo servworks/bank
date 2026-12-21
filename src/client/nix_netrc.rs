@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, anyhow};
 use tempfile::NamedTempFile;
 use tokio::fs;
+use xdg::BaseDirectories;
 
 /// The permission the configuration file should have.
 const FILE_MODE: u32 = 0o600;
@@ -47,9 +48,57 @@ impl NixNetrc {
         Ok(oath::credentials::app_state_dir("bank")?.join("netrc"))
     }
 
+    pub fn legacy_nix_netrc_path() -> Option<PathBuf> {
+        BaseDirectories::with_prefix("nix").find_config_file("netrc")
+    }
+
     pub async fn load() -> Result<Self> {
         let path = Self::default_path()?;
         Self::load_from(path).await
+    }
+
+    /// Loads `$XDG_STATE_HOME/bank/netrc`, migrating entries from `existing_netrc` or
+    /// `$XDG_CONFIG_HOME/nix/netrc` if the target file does not yet exist.
+    pub async fn load_or_migrate(existing_netrc: Option<&Path>) -> Result<Self> {
+        let target = Self::default_path()?;
+        let mut sources = Vec::new();
+        if let Some(legacy) = Self::legacy_nix_netrc_path()
+            && legacy != target
+        {
+            sources.push(legacy);
+        }
+        if let Some(configured) = existing_netrc
+            && configured != target
+            && !sources.iter().any(|p| p == configured)
+        {
+            sources.push(configured.to_path_buf());
+        }
+        Self::load_with_migration(target, &sources).await
+    }
+
+    /// Loads `path` if it exists; otherwise merges machine entries from each existing path in `sources`.
+    pub async fn load_with_migration(path: PathBuf, sources: &[PathBuf]) -> Result<Self> {
+        if path.exists() {
+            return Self::load_from(path).await;
+        }
+        let mut machines = HashMap::new();
+        for src in sources {
+            if src == &path || !src.exists() {
+                continue;
+            }
+            let content = fs::read_to_string(src)
+                .await
+                .with_context(|| format!("reading existing netrc {}", src.display()))?;
+            let parsed = parse_machines(&content)
+                .with_context(|| format!("parsing existing netrc {}", src.display()))?;
+            for (host, entry) in parsed {
+                machines.insert(host, entry);
+            }
+        }
+        Ok(Self {
+            path: Some(path),
+            machines,
+        })
     }
 
     pub async fn load_from(path: PathBuf) -> Result<Self> {
@@ -210,7 +259,7 @@ fn serialize_machines(w: &mut impl fmt::Write, machines: &HashMap<String, Machin
 
 fn get_next_token(s: &str) -> (&str, &str) {
     let s = strip_leading_whitespace(s);
-    if let Some(idx) = s.find(['\n', ' ', '\t']) {
+    if let Some(idx) = s.find(['\n', '\r', ' ', '\t']) {
         (&s[..idx], strip_leading_whitespace(&s[idx + 1..]))
     } else {
         (s, "")
@@ -218,7 +267,7 @@ fn get_next_token(s: &str) -> (&str, &str) {
 }
 
 fn strip_leading_whitespace(s: &str) -> &str {
-    if let Some(idx) = s.find(|c| c != '\n' && c != ' ' && c != '\t') {
+    if let Some(idx) = s.find(|c| c != '\n' && c != '\r' && c != ' ' && c != '\t') {
         &s[idx..]
     } else {
         ""
@@ -276,5 +325,44 @@ mod tests {
 
         let reparse = parse_machines(&serialized).unwrap();
         assert_eq!(machines, reparse);
+    }
+
+    #[tokio::test]
+    async fn test_load_with_migration_preserves_existing_hosts() {
+        let dir = tempfile::tempdir().unwrap();
+        let legacy = dir.path().join("legacy-netrc");
+        let custom = dir.path().join("custom-netrc");
+        let target = dir.path().join("state/bank/netrc");
+
+        std_fs::write(
+            &legacy,
+            "machine private.example login alice password secret-legacy\n",
+        )
+        .unwrap();
+        std_fs::write(
+            &custom,
+            "machine other.example login bob password secret-custom\n",
+        )
+        .unwrap();
+
+        let mut netrc = NixNetrc::load_with_migration(target.clone(), &[legacy, custom])
+            .await
+            .unwrap();
+        netrc.add_token("bank.example".to_string(), "bank-token".to_string());
+        netrc.save().await.unwrap();
+
+        let reloaded = NixNetrc::load_from(target).await.unwrap();
+        assert_eq!(
+            reloaded.machines["private.example"].password.as_deref(),
+            Some("secret-legacy")
+        );
+        assert_eq!(
+            reloaded.machines["other.example"].password.as_deref(),
+            Some("secret-custom")
+        );
+        assert_eq!(
+            reloaded.machines["bank.example"].password.as_deref(),
+            Some("bank-token")
+        );
     }
 }
