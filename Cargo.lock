@@ -959,7 +959,7 @@ dependencies = [
 
 [[package]]
 name = "bank"
-version = "0.1.9"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -3649,6 +3649,7 @@ dependencies = [
 [[package]]
 name = "oath"
 version = "0.5.0"
+source = "git+https://github.com/servworks/gate.git?tag=v0.4.0#e1df56ccdcf1d4b3bbfbdf3e14c158256d1bb87e"
 dependencies = [
  "aes-gcm",
  "anyhow",
