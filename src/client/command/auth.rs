@@ -4,8 +4,8 @@ use oath::cli::{
     AuthLoginArgs, AuthLogoutArgs, AuthProfileCommand, GlobalArgs, Table, emit_output, print_kv,
 };
 use oath::client::{
-    ServerProfile, ServiceDirectory, resolve_direct_token, run_device_login, run_ssh_login,
-    run_web_login, validate_server_url,
+    ServerProfile, ServiceDirectory, TokenExchanger, resolve_direct_token, run_gate_device_login,
+    run_ssh_login, run_web_login, validate_server_url,
 };
 use oath::credentials::{CredentialStore, MigrationReport};
 use oath::token::unix_now;
@@ -94,14 +94,37 @@ pub async fn run_login(global: &GlobalArgs, args: &AuthLoginArgs) -> Result<()> 
     validate_server_url(&url, args.insecure_http)?;
     let base_url = url.as_str().trim_end_matches('/');
 
+    let mut device_issuer_session: Option<(String, String)> = None;
     let token = if args.web {
         Some(run_web_login(&url).await?)
     } else if args.ssh {
         Some(run_ssh_login(&url, SSH_LOGIN_NAMESPACE, args.identity.as_deref()).await?)
     } else if args.device {
-        let dev_url = Url::parse(&format!("{base_url}/oauth2/device_authorization"))?;
-        let tok_url = Url::parse(&format!("{base_url}/oauth2/token"))?;
-        Some(run_device_login(&dev_url, &tok_url, BANK_APP.name, Some("openid profile")).await?)
+        let issuer_raw = args
+            .issuer
+            .clone()
+            .or_else(|| {
+                std::env::var("GATE_URL")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .or_else(|| ServiceDirectory::load_default().ok().and_then(|d| d.issuer))
+            .ok_or_else(|| {
+                anyhow!(
+                    "--device requires a Gate issuer URL; run `gate auth login default <gate-url> --device && gate auth service sync` or pass `--issuer <gate-url>`"
+                )
+            })?;
+        let issuer_url = Url::parse(&issuer_raw)
+            .with_context(|| format!("invalid Gate issuer URL {issuer_raw:?}"))?;
+        validate_server_url(&issuer_url, args.insecure_http)?;
+        let issuer_base = issuer_url.as_str().trim_end_matches('/').to_owned();
+        let gate_tok = run_gate_device_login(&issuer_url, BANK_APP.name).await?;
+        let exchange_url = format!("{issuer_base}/api/v1/auth/token-exchange");
+        let exchanged = TokenExchanger::new(exchange_url, gate_tok.clone(), BANK_APP.name, None)?
+            .get_token()
+            .await?;
+        device_issuer_session = Some((issuer_base, gate_tok));
+        Some(exchanged)
     } else if args.token_stdin {
         if args.token.is_some() {
             bail!("--token-stdin cannot be combined with a positional token argument");
@@ -124,10 +147,14 @@ pub async fn run_login(global: &GlobalArgs, args: &AuthLoginArgs) -> Result<()> 
     let effective_issuer = args
         .issuer
         .clone()
+        .or_else(|| device_issuer_session.as_ref().map(|(iss, _)| iss.clone()))
         .or_else(|| ServiceDirectory::load_default().ok().and_then(|d| d.issuer));
     profile.issuer = effective_issuer;
     let store = CredentialStore::new(cfg.credential_helper.as_ref());
 
+    if let Some((ref iss, ref gate_tok)) = device_issuer_session {
+        store.set_issuer_session(iss, gate_tok)?;
+    }
     if let Some(ref tok) = token {
         store.set_profile_token(BANK_APP.name, &profile_name, None, tok, Some(base_url))?;
     }
