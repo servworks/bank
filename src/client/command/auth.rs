@@ -4,8 +4,8 @@ use oath::cli::{
     AuthLoginArgs, AuthLogoutArgs, AuthProfileCommand, GlobalArgs, Table, emit_output, print_kv,
 };
 use oath::client::{
-    ServerProfile, ServiceDirectory, resolve_direct_token, run_gate_device_login, run_ssh_login,
-    run_web_login, validate_server_url,
+    ServerProfile, ServiceDirectory, resolve_direct_token, run_gate_device_login_with_ttl,
+    run_ssh_login, run_web_login, validate_server_url,
 };
 use oath::credentials::{CredentialStore, MigrationReport};
 use oath::token::unix_now;
@@ -116,7 +116,7 @@ pub async fn run_login(global: &GlobalArgs, args: &AuthLoginArgs) -> Result<()> 
         let issuer_url = Url::parse(&issuer_raw)
             .with_context(|| format!("invalid Gate issuer URL {issuer_raw:?}"))?;
         validate_server_url(&issuer_url, args.insecure_http)?;
-        Some(run_gate_device_login(&issuer_url, BANK_APP.name).await?)
+        Some(run_gate_device_login_with_ttl(&issuer_url, BANK_APP.name, args.ttl_seconds()?).await?)
     } else if args.token_stdin {
         if args.token.is_some() {
             bail!("--token-stdin cannot be combined with a positional token argument");
